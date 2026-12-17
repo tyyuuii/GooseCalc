@@ -27,4 +27,4 @@ AndroidManifest.xml
 bundle-android.txt
 
 # Patch files — do not host on GitHub
-im.patch
+*.patch

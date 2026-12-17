@@ -27,14 +27,30 @@ const HIST_ROW_H:     f32 = 35.0;
 const PAD:            f32 = 20.0;
 const CRASH_BANNER_H: f32 = 80.0;
 
-const BTN_COLS:  i32 = 4;
-const BTN_ROWS:  i32 = 5;
-const BTN_COUNT: i32 = 20;
+// Calculator visual layout tuning (all derived from screen size in compute()).
+const DISPLAY_TOP_FRAC:     f32 = 0.020;
+const DISPLAY_BOTTOM_FRAC:  f32 = 0.012;
+const GRID_TOP_GAP_FRAC:    f32 = 0.010;
+const GRID_MARGIN_X_FRAC:   f32 = 0.032;
+const GRID_MARGIN_X_MIN:    f32 = 12.0;
+const GRID_MARGIN_X_MAX:    f32 = 72.0;
+const GRID_GAP_FRAC:        f32 = 0.016;
+const GRID_GAP_MIN:         f32 = 8.0;
+const GRID_GAP_MAX:         f32 = 30.0;
+const GRID_BOTTOM_FRAC:     f32 = 0.028;
+const GRID_BOTTOM_MIN:      f32 = 12.0;
+const GRID_BOTTOM_MAX:      f32 = 36.0;
 
-const SCALE_DISPLAY: i32 = 6;
-const SCALE_BUTTON:  i32 = 6;   // font8x8: HIST = 162px at 6, fits 180px button
-const SCALE_HIST:    i32 = 3;
-const SCALE_CRASH:   i32 = 2;
+const BTN_COLS:   i32 = 4;
+const BTN_ROWS:   i32 = 5;
+const BTN_COUNT:  i32 = 20;
+const BTN_ACTIVE: i32 = 18;   // indices 0..17 are real keys; 18..19 are empty
+
+const SCALE_DISPLAY:     i32 = 12;  // max auto-shrink scale for display result
+const SCALE_BUTTON:      i32 = 6;   // Sudoku button font scale (unchanged)
+const SCALE_BUTTON_MAX:  i32 = 10;  // calculator keys auto-size up to this
+const SCALE_HIST:        i32 = 3;
+const SCALE_CRASH:       i32 = 2;
 
 // === Sudoku game ===
 
@@ -62,6 +78,17 @@ struct SudokuGame {
     showing_difficulty: bool,// true when difficulty dialog is shown
     game_over: bool,         // true when mistakes >= 3 and waiting for difficulty pick
     mistake_msg_timer: i32,  // frames remaining for "you made a mistake" dialog (60 = ~1s)
+}
+
+// Shared responsive Sudoku layout (consumed by both drawing and hit-testing).
+struct SudokuLayout {
+    board: Rect,             // exact square 9x9 board area
+    buttons: Rect[12],       // keypad buttons in visual reading order (4 cols x 3 rows)
+    header: Rect,            // header area for title / difficulty / mistake pips
+    dialog: Rect,            // difficulty/game-over modal panel
+    diff_buttons: Rect[3],   // Easy, Medium, Hard buttons inside dialog (indices 0,1,2)
+    mistake_panel: Rect,     // mistake toast panel, centered
+    is_landscape: bool,
 }
 
 fn new_sudoku() -> SudokuGame {
@@ -97,6 +124,30 @@ fn new_ui() -> UIState {
     return UIState { layout: empty_layout(), history_visible: false, pressed: -1, flash: 0 };
 }
 
+fn calc_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn calc_margin_x(wf: f32) -> f32 {
+    return calc_clamp_f32(wf * GRID_MARGIN_X_FRAC, GRID_MARGIN_X_MIN, GRID_MARGIN_X_MAX);
+}
+
+// Shared display card rect (layout + drawing agree on the same inset card).
+fn calc_display_card(w: i32, h: i32) -> Rect {
+    let wf = w as f32;
+    let hf = h as f32;
+    let display_h = hf * DISPLAY_H_FRAC;
+    let mx = calc_margin_x(wf);
+    return Rect {
+        x1: mx,
+        y1: hf * DISPLAY_TOP_FRAC,
+        x2: wf - mx,
+        y2: display_h - hf * DISPLAY_BOTTOM_FRAC,
+    };
+}
+
 fn compute(w: i32, h: i32) -> Layout {
     var lay = empty_layout();
     lay.width = w;
@@ -104,15 +155,25 @@ fn compute(w: i32, h: i32) -> Layout {
     let wf = w as f32;
     let hf = h as f32;
     let display_h = hf * DISPLAY_H_FRAC;
-    let grid_h = hf - display_h;
-    let bw = wf / (BTN_COLS as f32);
-    let bh = grid_h / (BTN_ROWS as f32);
+    let short_s = if wf < hf { wf } else { hf };
+    let mx = calc_margin_x(wf);
+    let gap = calc_clamp_f32(short_s * GRID_GAP_FRAC, GRID_GAP_MIN, GRID_GAP_MAX);
+    let grid_x1 = mx;
+    let grid_x2 = wf - mx;
+    let grid_y1 = display_h + hf * GRID_TOP_GAP_FRAC;
+    let grid_y2 = hf - calc_clamp_f32(short_s * GRID_BOTTOM_FRAC, GRID_BOTTOM_MIN, GRID_BOTTOM_MAX);
+    let grid_w = grid_x2 - grid_x1;
+    let grid_h = grid_y2 - grid_y1;
+    let cell_w = (grid_w - gap * ((BTN_COLS - 1) as f32)) / (BTN_COLS as f32);
+    let cell_h = (grid_h - gap * ((BTN_ROWS - 1) as f32)) / (BTN_ROWS as f32);
     for row in 0..5 {
         for col in 0..4 {
             let i = (row * 4 + col) as i32;
-            let x1 = (col as f32) * bw;
-            let y1 = display_h + (row as f32) * bh;
-            lay.buttons[i] = Rect { x1: x1, y1: y1, x2: x1 + bw, y2: y1 + bh };
+            if i < BTN_ACTIVE {
+                let x1 = grid_x1 + (col as f32) * (cell_w + gap);
+                let y1 = grid_y1 + (row as f32) * (cell_h + gap);
+                lay.buttons[i] = Rect { x1: x1, y1: y1, x2: x1 + cell_w, y2: y1 + cell_h };
+            }
         }
     }
     let pw = wf * PANEL_W_FRAC;
@@ -126,6 +187,285 @@ fn compute(w: i32, h: i32) -> Layout {
 
 fn button_font_px(scale: i32) -> i32 {
     return scale * (CHAR_CELL as i32);
+}
+
+// === Responsive Sudoku layout ===
+
+fn sudoku_min_f32(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b };
+}
+
+fn sudoku_max_f32(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b };
+}
+
+fn compute_sudoku_layout(w: i32, h: i32) -> SudokuLayout {
+    let wf_raw = w as f32;
+    let hf_raw = h as f32;
+    let wf = if wf_raw < 1.0 { 1.0 } else { wf_raw };
+    let hf = if hf_raw < 1.0 { 1.0 } else { hf_raw };
+    let is_land = wf > hf;
+    let short_s = sudoku_min_f32(wf, hf);
+
+    var sl = SudokuLayout {
+        board: empty_rect(),
+        buttons: [empty_rect(); 12],
+        header: empty_rect(),
+        dialog: empty_rect(),
+        diff_buttons: [empty_rect(); 3],
+        mistake_panel: empty_rect(),
+        is_landscape: is_land,
+    };
+
+    let margin_x = sudoku_min_f32(
+        calc_clamp_f32(short_s * 0.035, 12.0, 72.0),
+        wf * 0.25);
+    let top_m = sudoku_min_f32(
+        calc_clamp_f32(hf * 0.018, 10.0, 48.0),
+        hf * 0.06);
+    let bottom_m = top_m;
+    let gap = calc_clamp_f32(short_s * 0.016, 8.0, 28.0);
+    let kgap = sudoku_min_f32(
+        calc_clamp_f32(short_s * 0.014, 8.0, 24.0),
+        short_s * 0.04);
+
+    let header_h = sudoku_min_f32(
+        calc_clamp_f32(short_s * 0.085, 44.0, 120.0),
+        hf * 0.25);
+    sl.header = Rect {
+        x1: margin_x,
+        y1: top_m,
+        x2: wf - margin_x,
+        y2: top_m + header_h,
+    };
+
+    let content_top = top_m + header_h + gap;
+    var content_bottom = hf - bottom_m;
+    if content_bottom <= content_top + 1.0 {
+        content_bottom = content_top + 1.0;
+    }
+    let cw = wf - margin_x * 2.0;
+    let ch = content_bottom - content_top;
+
+    // Difficulty / game-over modal panel, centered.
+    var dialog_w = wf * 0.70;
+    var dialog_h = hf * 0.50;
+    if is_land {
+        dialog_w = sudoku_min_f32(dialog_w, hf * 0.90);
+        dialog_h = sudoku_min_f32(dialog_h, hf * 0.78);
+    } else {
+        dialog_h = sudoku_min_f32(dialog_h, wf * 1.10);
+    }
+    let dlg_x1 = (wf - dialog_w) * 0.5;
+    let dlg_y1 = (hf - dialog_h) * 0.5;
+    sl.dialog = Rect {
+        x1: dlg_x1,
+        y1: dlg_y1,
+        x2: dlg_x1 + dialog_w,
+        y2: dlg_y1 + dialog_h,
+    };
+
+    // Three stacked difficulty buttons inside the dialog.
+    let db_w = dialog_w * 0.56;
+    let db_x1 = dlg_x1 + (dialog_w - db_w) * 0.5;
+    let db_top = dlg_y1 + dialog_h * 0.42;
+    let db_bottom = dlg_y1 + dialog_h * 0.92;
+    let db_gap = dialog_h * 0.045;
+    var db_h = (db_bottom - db_top - db_gap * 2.0) / 3.0;
+    if db_h < 1.0 { db_h = 1.0; }
+    var di = 0;
+    while di < 3 {
+        let y1 = db_top + (di as f32) * (db_h + db_gap);
+        sl.diff_buttons[di] = Rect {
+            x1: db_x1,
+            y1: y1,
+            x2: db_x1 + db_w,
+            y2: y1 + db_h,
+        };
+        di += 1;
+    }
+
+    // Mistake toast panel, centered and wide enough for the message.
+    let mistake_w = sudoku_min_f32(
+        calc_clamp_f32(short_s * 0.78, 200.0, 900.0),
+        wf - margin_x * 2.0);
+    let mistake_h = sudoku_min_f32(
+        calc_clamp_f32(short_s * 0.14, 64.0, 160.0),
+        hf * 0.30);
+    let mist_x1 = (wf - mistake_w) * 0.5;
+    let mist_y1 = (hf - mistake_h) * 0.5;
+    sl.mistake_panel = Rect {
+        x1: mist_x1,
+        y1: mist_y1,
+        x2: mist_x1 + mistake_w,
+        y2: mist_y1 + mistake_h,
+    };
+
+    if is_land {
+        // Landscape: square board on the left, keypad on the right.
+        let raw_side = sudoku_max_f32(
+            sudoku_min_f32(ch, cw * 0.50),
+            1.0);
+        // Snap board side to a multiple of 9 so every cell is an exact size,
+        // and place it on integer pixels so width == height exactly in f32.
+        var side_i = raw_side as i32;
+        if side_i >= 9 { side_i = (side_i / 9) * 9; }
+        if side_i < 1 { side_i = 1; }
+        let board_side = side_i as f32;
+        let bx1 = margin_x as i32 as f32;
+        let by1 = ((content_top + (ch - board_side) * 0.5) as i32) as f32;
+        sl.board = Rect {
+            x1: bx1,
+            y1: by1,
+            x2: bx1 + board_side,
+            y2: by1 + board_side,
+        };
+
+        let kp_x1 = bx1 + board_side + gap;
+        var kp_x2 = wf - margin_x;
+        if kp_x2 <= kp_x1 {
+            kp_x2 = kp_x1 + 1.0;
+        }
+        let kp_w = kp_x2 - kp_x1;
+        let kp_h = ch;
+        let k_by_w = (kp_w - kgap * 3.0) / 4.0;
+        let k_by_h = (kp_h - kgap * 2.0) / 3.0;
+        var ksize = sudoku_min_f32(k_by_w, k_by_h);
+        if ksize < 1.0 { ksize = 1.0; }
+        let grid_w = ksize * 4.0 + kgap * 3.0;
+        let grid_h = ksize * 3.0 + kgap * 2.0;
+        let grid_x = kp_x1 + (kp_w - grid_w) * 0.5;
+        let grid_y = content_top + (kp_h - grid_h) * 0.5;
+        var row = 0;
+        while row < 3 {
+            var col = 0;
+            while col < 4 {
+                let slot = row * 4 + col;
+                let x1 = grid_x + (col as f32) * (ksize + kgap);
+                let y1 = grid_y + (row as f32) * (ksize + kgap);
+                sl.buttons[slot] = Rect {
+                    x1: x1,
+                    y1: y1,
+                    x2: x1 + ksize,
+                    y2: y1 + ksize,
+                };
+                col += 1;
+            }
+            row += 1;
+        }
+    } else {
+        // Portrait / square: square board below header, keypad below board.
+        let raw_side = sudoku_min_f32(cw, ch * 0.58);
+        // Snap board side to a multiple of 9 so every cell is an exact size,
+        // and place it on integer pixels so width == height exactly in f32.
+        var side_i = raw_side as i32;
+        if side_i >= 9 { side_i = (side_i / 9) * 9; }
+        if side_i < 1 { side_i = 1; }
+        let board_side = side_i as f32;
+        let bx1 = (((wf - board_side) * 0.5) as i32) as f32;
+        let by1 = content_top as i32 as f32;
+        sl.board = Rect {
+            x1: bx1,
+            y1: by1,
+            x2: bx1 + board_side,
+            y2: by1 + board_side,
+        };
+
+        let kp_y1 = by1 + board_side + gap;
+        var kp_y2 = content_bottom;
+        if kp_y2 <= kp_y1 {
+            kp_y2 = kp_y1 + 1.0;
+        }
+        let kp_w = cw;
+        let kp_h = kp_y2 - kp_y1;
+        let k_by_w = (kp_w - kgap * 3.0) / 4.0;
+        let k_by_h = (kp_h - kgap * 2.0) / 3.0;
+        var ksize = sudoku_min_f32(k_by_w, k_by_h);
+        if ksize < 1.0 { ksize = 1.0; }
+        let grid_w = ksize * 4.0 + kgap * 3.0;
+        let grid_h = ksize * 3.0 + kgap * 2.0;
+        let grid_x = margin_x + (kp_w - grid_w) * 0.5;
+        let grid_y = kp_y1 + (kp_h - grid_h) * 0.5;
+        var row = 0;
+        while row < 3 {
+            var col = 0;
+            while col < 4 {
+                let slot = row * 4 + col;
+                let x1 = grid_x + (col as f32) * (ksize + kgap);
+                let y1 = grid_y + (row as f32) * (ksize + kgap);
+                sl.buttons[slot] = Rect {
+                    x1: x1,
+                    y1: y1,
+                    x2: x1 + ksize,
+                    y2: y1 + ksize,
+                };
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+
+    return sl;
+}
+
+fn sudoku_board_cell_at(sl: const SudokuLayout&, x: f32, y: f32) -> i32 {
+    let b = &sl.board;
+    if x < b.x1 || x >= b.x2 || y < b.y1 || y >= b.y2 {
+        return -1;
+    }
+    let bw = b.x2 - b.x1;
+    let bh = b.y2 - b.y1;
+    if bw <= 0.0 || bh <= 0.0 {
+        return -1;
+    }
+    let cell_w = bw / 9.0;
+    let cell_h = bh / 9.0;
+    let col = ((x - b.x1) / cell_w) as i32;
+    let row = ((y - b.y1) / cell_h) as i32;
+    if col < 0 || col >= 9 || row < 0 || row >= 9 {
+        return -1;
+    }
+    return row * 9 + col;
+}
+
+fn sudoku_button_at(sl: const SudokuLayout&, x: f32, y: f32) -> i32 {
+    var i: i32 = 0;
+    while i < 12 {
+        let r = &sl.buttons[i];
+        if x >= r.x1 && x < r.x2 && y >= r.y1 && y < r.y2 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sudoku_difficulty_at(sl: const SudokuLayout&, x: f32, y: f32) -> i32 {
+    var i: i32 = 0;
+    while i < 3 {
+        let r = &sl.diff_buttons[i];
+        if x >= r.x1 && x < r.x2 && y >= r.y1 && y < r.y2 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sudoku_slot_id(slot: i32) -> i32 {
+    if slot < 0 || slot > 11 {
+        return -1;
+    }
+    if slot <= 8 {
+        return slot;
+    }
+    if slot == 9 {
+        return 12;
+    }
+    if slot == 10 {
+        return 16;
+    }
+    return 17;
 }
 
 // === Sudoku generator ===
@@ -246,14 +586,10 @@ fn generate_sudoku_puzzle(game: SudokuGame&, diff: SudokuDifficulty) {
     while i < 81 {
         if puzzle[order[i]] != 0 {
             // Try removing this cell
-            puzzle[order[i]] = 0;
-            // Check if the puzzle still has a unique solution
             let unique = sudoku_removal_keeps_unique(puzzle, order[i]);
             if unique {
+                puzzle[order[i]] = 0;
                 filled -= 1;
-            } else {
-                // Put it back — removing would break uniqueness
-                puzzle[order[i]] = full[order[i]];
             }
             if filled <= target_filled { break; }
         }
@@ -269,6 +605,7 @@ fn generate_sudoku_puzzle(game: SudokuGame&, diff: SudokuDifficulty) {
         i += 1;
     }
 
+    game.difficulty = diff;
     game.cursor = 0;
     game.solved = false;
     game.mistakes = 0;
@@ -280,4 +617,36 @@ fn generate_sudoku_puzzle(game: SudokuGame&, diff: SudokuDifficulty) {
 
 fn load_sudoku_puzzle(game: SudokuGame&, diff: SudokuDifficulty) {
     generate_sudoku_puzzle(game, diff);
+}
+
+// Restart the current puzzle from its fixed clues. Keeps fixed, solution and
+// difficulty, clears every user-entered cell and wrong flag, and resets state.
+fn sudoku_restart_puzzle(game: SudokuGame&) {
+    var i = 0;
+    while i < 81 {
+        if game.fixed[i] == 0 {
+            game.values[i] = 0;
+        }
+        game.wrong[i] = 0;
+        i += 1;
+    }
+    game.cursor = 0;
+    game.solved = false;
+    game.mistakes = 0;
+    game.highlight_num = -1;
+    game.game_over = false;
+    game.showing_difficulty = false;
+    game.mistake_msg_timer = 0;
+}
+
+// Select a board cell by index (0..80) and update the matching-number highlight.
+fn sudoku_select_cell(game: SudokuGame&, idx: i32) {
+    if idx < 0 || idx >= 81 { return; }
+    game.cursor = idx;
+    let v = game.values[idx];
+    if v >= 1 && v <= 9 {
+        game.highlight_num = v;
+    } else {
+        game.highlight_num = -1;
+    }
 }

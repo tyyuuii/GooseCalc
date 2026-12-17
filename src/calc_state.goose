@@ -340,9 +340,10 @@ fn sudoku_is_solved(values: const i32[81], fixed: const u8[81]) -> bool {
     return true;
 }
 
-// === Sudoku generator: backtracking solver ===
+// === Sudoku generator: MRV backtracking solver with bitmask tracking ===
 
-// Find first empty cell (value == 0), return index or -1 if none
+// Find first empty cell (value == 0), return index or -1 if none.
+// Kept for compatibility/debugging; the solver below uses MRV cell selection.
 fn sudoku_find_empty(values: const i32[81]) -> i32 {
     var i = 0;
     while i < 81 {
@@ -352,16 +353,91 @@ fn sudoku_find_empty(values: const i32[81]) -> i32 {
     return -1;
 }
 
-// Recursive backtracking solver. Returns true when grid is solved.
-// The grid is modified in place. Uses `rng` to randomize number order so
-// each generated puzzle is different.
-recursive fn sudoku_solve(values: i32[81]&, rng: SimpleRng&) -> bool {
-    let idx = sudoku_find_empty(values);
-    if idx == -1 { return true; }  // no empty cells = solved
+// Number of set bits among the low 9 bits of `mask`.
+fn sudoku_popcount9(mask: i32) -> i32 {
+    var m: i32 = mask & 0x1FF;
+    var c: i32 = 0;
+    while m != 0 {
+        m &= m - 1;
+        c += 1;
+    }
+    return c;
+}
 
-    // Build a shuffled list of numbers 1..9 using the RNG
-    var nums: i32[9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-    var k = 8;
+// Build row/col/box used-number bitmasks from `values`.
+// Returns false if any filled cell has an out-of-range value or duplicates a
+// number already present in its row, column or box.
+fn sudoku_build_masks(
+    values: const i32[81],
+    row_mask: i32[9]&,
+    col_mask: i32[9]&,
+    box_mask: i32[9]&
+) -> bool {
+    var i: i32 = 0;
+    while i < 81 {
+        let v = values[i];
+        if v != 0 {
+            if v < 1 || v > 9 { return false; }
+            let r = i / 9;
+            let c = i % 9;
+            let b = (r / 3) * 3 + (c / 3);
+            let bit: i32 = 1 << (v - 1);
+            if ((row_mask[r] & bit) != 0) || ((col_mask[c] & bit) != 0) || ((box_mask[b] & bit) != 0) {
+                return false;
+            }
+            row_mask[r] |= bit;
+            col_mask[c] |= bit;
+            box_mask[b] |= bit;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Recursive MRV solver. Chooses the empty cell with fewest legal candidates,
+// tries candidates in RNG-shuffled order, and maintains bitmasks in place.
+recursive fn sudoku_solve_rec(
+    values: i32[81]&,
+    rng: SimpleRng&,
+    row_mask: i32[9]&,
+    col_mask: i32[9]&,
+    box_mask: i32[9]&
+) -> bool {
+    var best_idx: i32 = -1;
+    var best_mask: i32 = 0;
+    var best_count: i32 = 10;
+
+    var i: i32 = 0;
+    while i < 81 {
+        if values[i] == 0 {
+            let r = i / 9;
+            let c = i % 9;
+            let b = (r / 3) * 3 + (c / 3);
+            let avail: i32 = 0x1FF & ~(row_mask[r] | col_mask[c] | box_mask[b]);
+            if avail == 0 { return false; }
+            let cnt = sudoku_popcount9(avail);
+            if cnt < best_count {
+                best_count = cnt;
+                best_idx = i;
+                best_mask = avail;
+            }
+        }
+        i += 1;
+    }
+    if best_idx == -1 { return true; }  // no empty cells = solved
+
+    // Collect candidates and shuffle them with the RNG.
+    var nums: i32[9] = [0; 9];
+    var num_count: i32 = 0;
+    var n: i32 = 1;
+    while n <= 9 {
+        if (best_mask & (1 << (n - 1))) != 0 {
+            nums[num_count] = n;
+            num_count += 1;
+        }
+        n += 1;
+    }
+    var k = num_count - 1;
     while k > 0 {
         let j = (rng_next(rng) as i64 % (k + 1) as i64) as i32;
         let tmp = nums[k];
@@ -370,42 +446,116 @@ recursive fn sudoku_solve(values: i32[81]&, rng: SimpleRng&) -> bool {
         k -= 1;
     }
 
-    var n = 0;
-    while n < 9 {
-        let num = nums[n];
-        values[idx] = num;
-        if sudoku_is_valid(values, idx as i32) {
-            if sudoku_solve(values, rng) { return true; }
+    let r = best_idx / 9;
+    let c = best_idx % 9;
+    let b = (r / 3) * 3 + (c / 3);
+    var ni: i32 = 0;
+    while ni < num_count {
+        let num = nums[ni];
+        let bit: i32 = 1 << (num - 1);
+        values[best_idx] = num;
+        row_mask[r] |= bit;
+        col_mask[c] |= bit;
+        box_mask[b] |= bit;
+        if sudoku_solve_rec(values, rng, row_mask, col_mask, box_mask) {
+            return true;
         }
-        values[idx] = 0;
-        n += 1;
+        row_mask[r] &= ~bit;
+        col_mask[c] &= ~bit;
+        box_mask[b] &= ~bit;
+        values[best_idx] = 0;
+        ni += 1;
     }
     return false;
 }
 
-// Count solutions up to `limit` (used to verify unique solution after cell removal).
-// Returns the count (capped at `limit`).
-recursive fn sudoku_count_solutions(values: i32[81]&, limit: i32) -> i32 {
-    if limit <= 0 { return limit; }
-    let idx = sudoku_find_empty(values);
-    if idx == -1 { return 1; }  // found one complete solution
+// Solve a Sudoku grid in place using randomized MRV backtracking.
+// The grid is modified in place; `rng` randomizes candidate order so each
+// generated full grid is different. Returns true when solved.
+fn sudoku_solve(values: i32[81]&, rng: SimpleRng&) -> bool {
+    var row_mask: i32[9] = [0; 9];
+    var col_mask: i32[9] = [0; 9];
+    var box_mask: i32[9] = [0; 9];
+    if !sudoku_build_masks(values, row_mask, col_mask, box_mask) {
+        return false;
+    }
+    return sudoku_solve_rec(values, rng, row_mask, col_mask, box_mask);
+}
 
-    var count: i32 = 0;
-    var num: i32 = 1;
-    while num <= 9 && count < limit {
-        values[idx] = num;
-        if sudoku_is_valid(values, idx as i32) {
-            count += sudoku_count_solutions(values, limit - count);
+// Recursive MRV solution counter, capped at `limit`.
+recursive fn sudoku_count_rec(
+    values: i32[81]&,
+    limit: i32,
+    row_mask: i32[9]&,
+    col_mask: i32[9]&,
+    box_mask: i32[9]&
+) -> i32 {
+    if limit <= 0 { return 0; }
+
+    var best_idx: i32 = -1;
+    var best_mask: i32 = 0;
+    var best_count: i32 = 10;
+
+    var i: i32 = 0;
+    while i < 81 {
+        if values[i] == 0 {
+            let r = i / 9;
+            let c = i % 9;
+            let b = (r / 3) * 3 + (c / 3);
+            let avail: i32 = 0x1FF & ~(row_mask[r] | col_mask[c] | box_mask[b]);
+            if avail == 0 { return 0; }
+            let cnt = sudoku_popcount9(avail);
+            if cnt < best_count {
+                best_count = cnt;
+                best_idx = i;
+                best_mask = avail;
+            }
         }
-        values[idx] = 0;
-        num += 1;
+        i += 1;
+    }
+    if best_idx == -1 { return 1; }  // found one complete solution
+
+    let r = best_idx / 9;
+    let c = best_idx % 9;
+    let b = (r / 3) * 3 + (c / 3);
+    var count: i32 = 0;
+    var n: i32 = 1;
+    while n <= 9 && count < limit {
+        let bit: i32 = 1 << (n - 1);
+        if (best_mask & bit) != 0 {
+            values[best_idx] = n;
+            row_mask[r] |= bit;
+            col_mask[c] |= bit;
+            box_mask[b] |= bit;
+            count += sudoku_count_rec(values, limit - count, row_mask, col_mask, box_mask);
+            row_mask[r] &= ~bit;
+            col_mask[c] &= ~bit;
+            box_mask[b] &= ~bit;
+            values[best_idx] = 0;
+        }
+        n += 1;
     }
     return count;
 }
 
+// Count solutions up to `limit` (used to verify unique solution after cell removal).
+// Returns the count (capped at `limit`).
+fn sudoku_count_solutions(values: i32[81]&, limit: i32) -> i32 {
+    if limit <= 0 { return 0; }
+    var row_mask: i32[9] = [0; 9];
+    var col_mask: i32[9] = [0; 9];
+    var box_mask: i32[9] = [0; 9];
+    if !sudoku_build_masks(values, row_mask, col_mask, box_mask) {
+        return 0;
+    }
+    return sudoku_count_rec(values, limit, row_mask, col_mask, box_mask);
+}
+
 // Check if removing cell at `idx` still leaves a unique solution.
 // Returns true if the puzzle with that cell removed has exactly one solution.
+// Leaves `values` unchanged (restores the removed cell).
 fn sudoku_removal_keeps_unique(values: i32[81]&, idx: i32) -> bool {
+    if idx < 0 || idx >= 81 { return false; }
     let saved = values[idx];
     values[idx] = 0;
     let count = sudoku_count_solutions(values, 2);

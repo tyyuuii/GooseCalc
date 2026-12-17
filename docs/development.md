@@ -19,35 +19,45 @@ make \
   CFLAGS_ARM64="-target aarch64-linux-android29"
 ```
 
+Typecheck Goose sources (always target the root module):
+
+```bash
+goose check src/calc_main.goose
+```
+
 ## Adding a New Goose Module
 
-1. Create `src/calc_new.goose`
-2. Import it in `calc_main.goose`
+1. Create `src/calc_*.goose` (or `src/fbw_*.goose`).
+2. Import it from `src/calc_main.goose` (or the owning FBW module).
 3. Follow these rules:
-   - **Only `calc_bridge.goose` imports `ffi`**
-   - **Only `calc_main.goose` exports functions to C**
-   - Keep import graph acyclic
-   - Use integer-only types for any FFI boundary
+   - **Only `calc_bridge.goose` and `fbw_bridge.goose` import `ffi`.**
+   - **Only `calc_main.goose` exports functions to C** (`export fn`).
+   - Keep the import graph acyclic.
+   - Use integer-only types (`i32`/`u32`, fixed-point units, packed quads) for anything crossing the FFI boundary.
+   - Never hand-edit `calc_main.c` / `calc_main.h`; the Makefile regenerates them from `src/calc_main.goose`.
+4. Note: `calc_layout.goose` and `calc_state.goose` reference helpers in each other (RNG/Sudoku solver), so check the whole program via `src/calc_main.goose`.
 
 ## Modifying the Build
 
+The root `Makefile` includes `rawdrawandroid/Makefile` and adds the Goose compilation + link-override rules. `SRC := main.c crash.c fbw_gl.c`.
+
 ### Changing the APK name
-Edit `APPNAME` in `Makefile` and `AndroidManifest.xml.template`.
+Edit `APPNAME` in `Makefile` (or pass `APPNAME=...` on the make command line) and check `AndroidManifest.xml.template` / `Sources/res/values/strings.xml`.
 
 ### Changing the package name
-Edit `PACKAGENAME` in `Makefile` and update the manifest template.
+Edit `PACKAGENAME?=com.goosecalc.app` in `Makefile` (or pass `PACKAGENAME=...`).
 
 ### Changing target SDK
-Edit `ANDROIDVERSION` and `ANDROIDTARGET` in Makefile or pass via environment.
+Edit `ANDROIDVERSION` / `ANDROIDTARGET` in `Makefile` or pass via make variables/environment.
 
 ### Changing minimum SDK
-Edit `MINSDKVERSION` in Makefile or pass via environment. Defaults to `23` (Android 6). The compile target (`ANDROIDVERSION`) can stay at `29` (Android 10) — `minSdkVersion` and the compile target are decoupled.
+Edit `MINSDKVERSION` in `Makefile` or pass via make variable/environment. Defaults to `23` (Android 6). The compile target (`ANDROIDVERSION`) can stay at `29` (Android 10) — `minSdkVersion` and the compile target are decoupled.
 
 ## Signing Key Management
 
-The keystore (`my-release-key.keystore`) must be preserved for all updates.
+The keystore (`my-release-key.keystore`) must be preserved for all updates and is gitignored (`*.keystore`) — never commit it.
 
-**To generate a new keystore:**
+**To generate a new keystore (only for a new app identity):**
 ```bash
 keytool -genkey -v -keystore my-release-key.keystore \
   -alias standkey -keyalg RSA -keysize 2048 \
@@ -56,27 +66,32 @@ keytool -genkey -v -keystore my-release-key.keystore \
   -dname "CN=goosecalc, OU=GooseCalc, O=GooseCalc, L=Termux, S=Termux, C=US"
 ```
 
+Default signing parameters come from the vendored rawdrawandroid Makefile (`KEYSTOREFILE=my-release-key.keystore`, `ALIASNAME?=standkey`, `STOREPASS?=password`). Override via make variables/environment if needed.
+
 **Never change the keystore after publishing** — existing installations will fail to update with "App not installed."
+
+For CI, configure the repository secrets described in [build.md](build.md#ci-signing-secrets): `KEYSTORE_BASE64` (required for stable signing), plus `KEYSTORE_PASSWORD` and `KEY_ALIAS` when they differ from the defaults (`password` / `standkey`; they must match the uploaded keystore, and store/key password must be identical because rawdrawandroid uses `STOREPASS` for both).
 
 ## Adding New C Symbols for Goose
 
-1. Add function in `main.c` with `__attribute__((visibility("default")))`
-2. Declare `extern fn` in `calc_bridge.goose`
-3. Create a safe Goose wrapper in `calc_bridge.goose`
-4. Use the wrapper from other Goose modules
+1. Add function in `main.c` (or `fbw_gl.c`) with `__attribute__((visibility("default")))`.
+2. Declare `extern fn` in the appropriate bridge (`calc_bridge.goose` or `fbw_bridge.goose`).
+3. Create a safe integer-only Goose wrapper in that bridge module.
+4. Use the wrapper from other Goose modules.
 
 ## Adding New Drawing Primitives
 
-All drawing goes through CNFG functions accessed via `calc_bridge.goose`:
+All 2D drawing goes through CNFG functions wrapped in `calc_bridge.goose`:
 
 ```goose
 // In calc_bridge.goose
-extern fn CNFGTackRectangle(x1: f32, y1: f32, x2: f32, y2: f32);
 extern fn CNFGTackSegment(x1: i16, y1: i16, x2: i16, y2: i16);
 extern fn CNFGColor(rgba: u32);
+// Integer-only C shim (casts to float in main.c):
+extern fn goose_draw_rect(x1: i32, y1: i32, x2: i32, y2: i32);
 ```
 
-Colors are `0xRRGGBBAA`. Use `CNFGTackRectangle` for filled rects, `CNFGTackSegment` for lines.
+Colors are `0xRRGGBBAA`. Use `draw_rect` for filled rects and `draw_segment` for lines. (`CNFGTackRectangle`/`CNFGDrawText` raw float externs remain declared in `calc_bridge.goose` but are unused; avoid float FFI.)
 
 ## Text Rendering
 
@@ -95,46 +110,64 @@ fn draw_text(x: i32, y: i32, s: u8[>..], scale: i32) {
 }
 ```
 
-C-side implementation in `main.c` uses `font8x8.h` bitmap font, rendering each glyph as filled rectangles.
+C-side implementation in `main.c` uses `font8x8.h` (640-byte staging buffer in C, proportional per-glyph advances). `fbw_bridge.goose` has its own `fbw_text`/`fbw_text_w` helpers using the same protocol.
+
+## FBW Development Notes
+
+* All FBW simulation logic lives in `src/fbw_core.goose` with no rendering dependency; `src/fbw_mobile.goose` owns controls/HUD/modals/save/GL sync; `fbw_gl.c` is the OpenGL ES 2.0 renderer (GLSL ES 1.00 shaders; rawdrawandroid creates an ES 2.0 EGL context while the Makefile links `-lGLESv3`).
+* FBW calls into C only through `fbw_bridge.goose` (integer-safe: milli-units/milliradians/packed quads).
+* Chunk/neighbor/inward sync is dirty-flagged; see `sync_chunks_to_gl`, `sync_inward_to_gl`, `sync_dynamic_to_gl` in `fbw_mobile.goose`.
+* `FBW_XAR_1TO1_CHANGELOG.md` records gameplay fidelity decisions and documented simplifications.
 
 ## Debugging
 
 ### No ADB available
-- Crash logs go to file manager: `Android/data/com.goosecalc.app/files/crash.log`
-- On-screen crash viewer shows fault details
-- No stdout/stderr (removed for release builds)
+- Crash logs go to file manager: `Android/data/com.goosecalc.app/files/crash.log` (when external path is available; see [crash-reporter.md](crash-reporter.md)).
+- On-screen crash viewer shows the previous log; any tap or Back dismisses.
+- No stdout/stderr in release builds.
 
 ### With ADB
 ```bash
 adb logcat | grep UnsatisfiedLinkError  # Check for missing symbols
-adb install -r goosecalc.apk             # Install via ADB
+adb install -r goosecalc.apk             # Install on device
 ```
 
 ## Release Process
 
-1. Update `VERSION` file (e.g. `0.2.5`)
-2. Build APK
-3. Copy to device storage (e.g. `goosecalc-latest.apk`)
-4. Copy to versioned APK name (e.g. `goosecalc-<version>.apk`)
-5. Run `bundle.sh` to regenerate source bundle
-6. Test on device before publishing
+1. Commit changes on `main` and verify `goose check src/calc_main.goose` (0 errors).
+2. Update docs/changelog as needed. There is no `VERSION` file — the version is the git tag (currently `v0.4.8`).
+3. Ensure CI signing secrets are configured (`KEYSTORE_BASE64` etc.) so the APK keeps the same signature.
+4. Tag and push:
+   ```bash
+   git tag vX.Y.Z
+   git push origin main --tags
+   ```
+5. GitHub Actions builds `goosecalc.apk`, verifies the signature, and creates a GitHub release with the APK on the tag push.
+6. Test the release APK on a device before sharing.
 
 ## Known Issues & Workarounds
 
 | Issue | Workaround |
 |-------|-----------|
-| Goose f32 FFI bug on ARM64 | Pass integers to C wrapper, cast to float in C |
-| No `os` module in Goose | History save/load stubbed (returns empty) |
-| No ADB for log viewing | Crash reporter writes to file manager |
-| Signature conflict on upgrade | Uninstall first, or use same keystore |
+| Goose f32 FFI bug on ARM64 | Integer-only FFI wrappers; cast to float in C shims (`goose_draw_rect`, GL calls) |
+| Crash viewer flags startup-only log after OS kill | Known detection limitation; docs describe actual behavior, filtering on `signal:` not yet implemented |
+| Calculator/Sudoku state not persisted | History save/load stubbed; only FBW has save/load (`fbw_save.bin`) |
+| History panel not scrollable | Shows newest entries that fit; older entries stay in the 32-entry ring buffer |
+| FBW click SFX kind 0 dropped | `fbw_sound_fx` rejects `kind <= 0`, so `fbw_sound_fx(SFX_CLICK)` queued by FBW UI code is silent; kind 0 is the click slot used by `sound_click()` outside FBW |
+| APK includes `calc_main.o` | Root Makefile writes the Goose object under `makecapk/lib/arm64-v8a/`, which rawdrawandroid zips; runtime is unaffected but the APK is larger (see [build.md](build.md#verification)) |
+| FBW SFX queue drops overlapping sounds | `queue_sfx` keeps only the highest pending kind (single OpenSL ES player) |
+| CI APK signature changes every build | Set `KEYSTORE_BASE64`/`KEYSTORE_PASSWORD`/`KEY_ALIAS` repository secrets |
+| Signature conflict on upgrade | Uninstall first, or sign with the same keystore |
 | Back key fires on press AND release | `HandleKey` checks `bDown` — only acts on key down |
 | ALooper not drained while `window == NULL` | `CNFGHandleInput()` called before `window == NULL` guard — prevents background→foreground freeze |
+| `goose check src/calc_state.goose` fails | Cross-module helpers rely on root imports; always check `src/calc_main.goose` |
 
 ## Project Conventions
 
-- Goose files: snake_case (`calc_*.goose`)
-- Struct names: PascalCase (`CalcState`, `Layout`, `Rect`)
-- Constants: SCREAMING_SNAKE (`MAX_DISPLAY_CHARS`)
-- Functions: snake_case (`input_digit`, `format_number`)
-- C functions called from Goose: `visibility("default")`
+- Goose files: snake_case (`calc_*.goose`, `fbw_*.goose`)
+- Struct names: PascalCase (`CalcState`, `Layout`, `Rect`, `SudokuGame`)
+- Constants: SCREAMING_SNAKE (`MAX_DISPLAY_CHARS`, `FBW_SEQ`)
+- Functions: snake_case (`input_digit`, `format_number`, `fbw_mobile_enter`)
+- C functions called from Goose: `__attribute__((visibility("default")))`
 - Goose functions exported to C: `export fn` in `calc_main.goose` only
+- Generated files (`calc_main.c`, `calc_main.h`) are never edited by hand

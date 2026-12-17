@@ -3,7 +3,8 @@
 import calc_layout;
 
 fn button_at(lay: const Layout&, x: f32, y: f32) -> i32 {
-    for i in 0..20 {
+    // Only real keys 0..17 are interactive; slots 18..19 stay empty/decorative.
+    for i in 0..BTN_ACTIVE {
         let r = &lay.buttons[i];
         if x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2 {
             return i as i32;

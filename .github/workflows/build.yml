@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 jobs:
   build:
@@ -33,9 +34,9 @@ jobs:
 
       - name: Install Android SDK platform (system SDK)
         run: |
-          sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME "platforms;android-29" > /dev/null 2>&1 || true
-          # Also accept all licenses
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME --licenses > /dev/null 2>&1 || true
+          yes | sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME --licenses > /dev/null 2>&1 || true
+          sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME "platforms;android-29"
+          test -f "$ANDROID_HOME/platforms/android-29/android.jar"
 
       - name: Download prebuilt Goose compiler
         run: |
@@ -48,6 +49,23 @@ jobs:
           echo "PATH=$PWD/$(dirname "$GOOSE_PATH"):$PATH" >> $GITHUB_ENV
           "$GOOSE_PATH" version
 
+      - name: Restore signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > my-release-key.keystore
+            test -s my-release-key.keystore
+            keytool -list -keystore my-release-key.keystore \
+              -alias "${KEY_ALIAS:-standkey}" \
+              -storepass "${KEYSTORE_PASSWORD:-password}" > /dev/null
+            echo "Using signing keystore from KEYSTORE_BASE64 secret."
+          else
+            echo "::warning title=Signing key missing::KEYSTORE_BASE64 secret is not set; rawdrawandroid will generate an ephemeral keystore, so the APK signature will change on every build."
+          fi
+
       - name: Build GooseCalc APK
         env:
           NDK: ${{ env.NDK_HOME }}
@@ -56,15 +74,27 @@ jobs:
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
           OS_NAME: linux-x86_64
           GOOSE: ${{ env.GOOSE_BIN }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           export ANDROID_NDK_HOME="$NDK"
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
           export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          export STOREPASS="${KEYSTORE_PASSWORD:-password}"
+          export ALIASNAME="${KEY_ALIAS:-standkey}"
           make clean
           make CC_ARM64="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
 
+      - name: Verify APK signature
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          "$APKSIGNER" verify --verbose goosecalc.apk
+
       - name: Release APK
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: goosecalc.apk

@@ -4,20 +4,23 @@
 
 ### Prerequisites on Android Device
 
-1. **Enable "Install unknown apps"** for your file manager:
-   - Settings → Apps → [Your File Manager] → Install unknown apps → **Allow from this source**
-2. **Disable Play Protect** (temporarily, if needed):
-   - Play Store → Profile → Play Protect → Settings → "Scan apps with Play Protect" → OFF
+* **Android 6+ (API 23 or newer)**, **arm64-v8a** device
+* **Enable "Install unknown apps"** for your file manager:
+  - Settings → Apps → [Your File Manager] → Install unknown apps → **Allow from this source**
+* **Disable Play Protect** (temporarily, if needed):
+  - Play Store → Profile → Play Protect → Settings → "Scan apps with Play Protect" → OFF
 
 ### Installation Steps
 
-1. Transfer the APK to device storage (e.g. via file manager or ADB):
-   ```
-   goosecalc-latest.apk
-   ```
-2. Open your file manager and navigate to the APK
-3. Tap the APK to install
-4. If prompted, confirm "Install anyway"
+1. Obtain `goosecalc.apk` (from a GitHub release or by building locally) and transfer it to device storage.
+2. Open your file manager and navigate to the APK.
+3. Tap the APK to install.
+4. If prompted, confirm "Install anyway".
+
+You can also install via ADB:
+```bash
+adb install -r goosecalc.apk
+```
 
 ### Upgrading
 
@@ -28,29 +31,44 @@ Then install the new APK.
 
 ### First Launch
 
-1. Tap the GooseCalc icon
-2. Calculator appears with `0` display
-3. Tap buttons to calculate
-4. Tap "HIST" to view history, "X" to close history panel
-5. Tap "C" to clear
+1. Tap the GooseCalc icon.
+2. Calculator appears with `0` display.
+3. Tap buttons to calculate.
+4. Tap "HIST" to view history (session-only, newest entries first), "X" to close the history panel.
+5. Tap "C" to clear.
+
+## Hidden Modes
+
+| Code | Mode | Notes |
+|------|------|-------|
+| `6 9 + 4 2 0 / 6 9 =` | Sudoku | Final `=` is consumed by cheat detection and opens the difficulty picker directly; the expression is not evaluated |
+| `1 0 + 1 6 9 = =` | Fractal Block World | First `=` evaluates `10 + 169 = 179`; second `=` launches FBW in landscape |
+
+Cheat codes only work in calculator mode; a mismatched button resets progress. Sudoku exits via the on-screen `EXIT` button or Back (when no dialog is showing). FBW exits via the pause menu "Exit" option or its back-key pause flow; exiting saves and restores calculator orientation.
 
 ## Troubleshooting
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| "App not installed" | Signature conflict with existing install | Uninstall existing GooseCalc first |
+| "App not installed" | Signature conflict with existing install | Uninstall existing GooseCalc first, or use the same keystore |
 | "App not installed" | Play Protect blocking | Disable Play Protect temporarily |
-| "Parse error" | Corrupt APK download | Re-download APK |
-| App crashes on launch | Missing native symbols | Rebuild with correct keystore and symbols |
+| "Parse error" | Corrupt APK download or wrong architecture | Re-download the arm64-v8a release APK |
+| App crashes on launch | Missing native symbols / bad linkage | Rebuild with correct keystore and symbols; check with `adb logcat` |
 | Black screen | Window not ready | Wait, or rotate device to trigger resize |
+| Crash viewer shows after force-stop | Previous `crash.log` has only the startup marker (known limitation) | Tap anywhere or Back to dismiss; see [crash-reporter.md](crash-reporter.md) |
 
-## Crash Log Access
+## Crash Log & Save Data
 
-If the app crashes, the log is written to:
-- **File Manager path:** `Android/data/com.goosecalc.app/files/crash.log`
-- **Internal path:** app-private data directory
+Crash logs are written to:
 
-On next launch, an on-screen "CRASH DETECTED" banner shows fault details. Tap "Dismiss" to clear.
+- **File Manager path (primary):** `Android/data/com.goosecalc.app/files/crash.log` (when external storage path is available)
+- **Internal path (fallback):** app-private data directory `crash.log`
+
+On next launch, the crash viewer shows the previous log; tap anywhere or press Back to dismiss. The log is deleted on clean exit.
+
+Fractal Block World save data is stored separately:
+
+- **FBW save:** app-private `files/fbw_save.bin` (`internalDataPath`, external fallback), checksummed and written atomically. Calculator history and Sudoku state are not persisted.
 
 ## Usage Examples
 
@@ -61,8 +79,10 @@ On next launch, an on-screen "CRASH DETECTED" banner shows fault details. Tap "D
 | 2 + 3 * 4 | `2`, `+`, `3`, `*`, `4`, `=` | `20` |
 | 3.14 + 2 | `3`, `.`, `1`, `4`, `+`, `2`, `=` | `5.14` |
 | View history | `HIST` | History panel |
-| Close history | Tap `X` | Back to calculator |
+| Close history | Tap `X` (or Back) | Back to calculator |
+| Sudoku | `6 9 + 4 2 0 / 6 9 =` | Difficulty picker → 9×9 board |
+| Fractal Block World | `1 0 + 1 6 9 = =` | Landscape FBW title/play view |
 
 ## Rotation
 
-Supports landscape and portrait via `screenOrientation="fullSensor"`. Layout auto-recomputes on rotation.
+Calculator and Sudoku support landscape and portrait via `android:screenOrientation="fullSensor"`; layout auto-recomputes on rotation (`goose_force_resize`). Entering Fractal Block World requests sensor-landscape via JNI and restores unspecified orientation on exit.

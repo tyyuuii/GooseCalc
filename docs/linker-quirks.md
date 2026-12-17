@@ -12,47 +12,56 @@ GooseCalc is split across two language worlds:
 
 | Side | Language | Responsibility |
 |------|----------|----------------|
-| **Goose** | Goose systems language | Calculator UI, state machine, event handling, formatting |
-| **C** | C (via rawdrawandroid) | Android NativeActivity glue, OpenGL ES rendering (CNFG), crash reporter, OpenSL ES audio |
+| **Goose** | Goose systems language | Calculator UI/state, Sudoku, Fractal Block World simulation/UI, event handling, formatting |
+| **C** | C (via rawdrawandroid + custom files) | Android NativeActivity glue, 2D CNFG rendering, OpenGL ES 2.0 FBW renderer (`fbw_gl.c`, GLSL ES 1.00 shaders), crash reporter, OpenSL ES audio, save IO |
 
-They meet at a **single FFI boundary**: only `calc_bridge.goose` imports `ffi`, and only `calc_main.goose` exports functions to C.
+They meet at **two FFI bridge modules**: `calc_bridge.goose` and `fbw_bridge.goose` are the only files that import `ffi`. Only `calc_main.goose` exports functions to C.
 
 ### The build pipeline
 
 ```
-src/calc_main.goose  ──goose -o calc_main.c──>  calc_main.c
-calc_main.c          ──clang -c───────────────>  calc_main.o
-main.c crash.c       ──clang -c───────────────>  main.o crash.o
-calc_main.o + main.o + crash.o  ──clang──>  libgoosecalc.so
+src/calc_main.goose  ──goose --standalone --header calc_main.h -o calc_main.c──>  calc_main.c + calc_main.h
+calc_main.c          ──clang -c───────────────────────────────────────────────>  calc_main.o
+main.c crash.c fbw_gl.c + rawdrawandroid glue  ──clang -c──────────────────────>  object files
+all objects          ──clang -shared──────────────────────────────────────────>  libgoosecalc.so
 libgoosecalc.so      ───>  packaged into APK (makecapk/lib/arm64-v8a/)
 ```
 
+`SRC := main.c crash.c fbw_gl.c` in the root Makefile; the rawdrawandroid Makefile adds `android_native_app_glue.c` and compiles everything with `-fvisibility=hidden`.
+
 ### What `goose` generates
 
-Running `goose --standalone --header calc_main.h -o calc_main.c src/calc_main.goose` produces:
+Running `goose --standalone --header calc_main.h -o calc_main.c src/calc_main.goose` compiles all 12 Goose modules (reachable from the root) and produces:
 
 1. **`calc_main.c`** — C translation of all Goose code, including:
-   - Generated struct types (`CalcState_g`, `Layout_g`, `History_g`, etc.) with `gs_*` scalar typedefs
-   - Exported function prototypes bound with `__attribute__((visibility("default")))` so they're visible to the C linker
+   - Generated struct types (`CalcState_g`, `Layout_g`, etc.) with `gs_*` scalar typedefs
+   - Exported function definitions with default visibility so they're visible to the C linker
    - Internal Goose functions with hidden visibility (not callable from C)
 
 2. **`calc_main.h`** — C header declaring the exported Goose functions:
    ```c
    void goose_init(int argc, char **argv);
    void goose_exit(void);
+   gs_i32 goose_handle_pointer(gs_i32, gs_i32, gs_i32, gs_i32);
    gs_i32 goose_handle_touch(gs_i32, gs_i32, gs_i32);
    void goose_draw(void);
    gs_i32 goose_handle_back(void);
    void goose_force_resize(void);
+   void goose_handle_suspend(void);
+   gs_i32 goose_is_fbw(void);
    ```
 
 ### The C host (main.c)
 
 `main.c` is the entry point called by rawdrawandroid's `android_main` glue (`ANativeActivity_onCreate`). It:
-1. Installs crash signal handlers
-2. Calls `goose_init(argc, argv)` to start the Goose runtime
-3. Enters the render loop: `CNFGHandleInput()` → `goose_draw()` → `CNFGSwapBuffers()`
-4. On exit, calls `crash_clear()` and `goose_exit()`
+1. Reads the previous `crash.log` into memory (before truncation)
+2. Initializes the crash reporter (`crash_reporter_init`)
+3. Calls `goose_init(argc, argv)` to start the Goose runtime
+4. Sets up graphics (`CNFGSetupFullscreen`) and audio (`sound_init`)
+5. Enters the render loop: `CNFGHandleInput()` → `goose_draw()` → `CNFGSwapBuffers()`
+6. On exit, stops BGM, calls `goose_handle_suspend()`, `crash_clear()`, and `goose_exit()`
+
+`HandleButton`/`HandleMotion` forward touch events to `goose_handle_pointer`; `HandleKey` forwards back to `goose_handle_back()`; `HandleSuspend`/`HandleResume` pause/resume BGM and notify Goose.
 
 ---
 
@@ -60,26 +69,29 @@ Running `goose --standalone --header calc_main.h -o calc_main.c src/calc_main.go
 
 ### Quirk 1: `-fvisibility=hidden` hides Goose exports
 
-The Makefile compiles with `-fvisibility=hidden`. Without `__attribute__((visibility("default")))` on every C function that Goose calls, the linker drops those symbols from `libgoosecalc.so`. Goose's `extern fn` declarations then resolve to `NULL` at runtime → immediate crash on first touch/draw.
+The C side compiles with `-fvisibility=hidden`. Without `__attribute__((visibility("default")))` on every C function that Goose calls, the linker drops those symbols from `libgoosecalc.so`. Goose's `extern fn` declarations then fail to resolve at runtime.
 
-**Fix applied:** All C accessors in `main.c` use `__attribute__((visibility("default")))`:
+**Fix applied:** All C functions called from Goose in `main.c` (bridge accessors, text protocol, audio/BGM, save stream, orientation, time), `fbw_gl.c`, and `crash.c` where applicable use default visibility, e.g.:
 ```c
 __attribute__((visibility("default"))) int get_CNFGPenX(void) { ... }
 ```
 
 ### Quirk 2: Goose `export fn` must be linked into the SAME `.so`
 
-Goose compiles `calc_main.goose` → `calc_main.c` → `calc_main.o`. This object must be linked into `libgoosecalc.so` alongside `main.c` and `crash.c`. If the Goose object is omitted or linked into a different shared library, C can't find `goose_draw`, `goose_handle_touch`, etc. → `UnsatisfiedLinkError` at app launch.
+Goose compiles `calc_main.goose` → `calc_main.c` → `calc_main.o`. This object must be linked into `libgoosecalc.so` alongside `main.c`, `crash.c`, and `fbw_gl.c`. If the Goose object is omitted or linked into a different shared library, C can't find `goose_draw`, `goose_handle_pointer`, etc. → `UnsatisfiedLinkError` at app launch.
 
-**Fix applied:** The Makefile override links `calc_main.o` directly into `$(TARGETS)`:
+**Fix applied:** The root Makefile overrides the arm64 `.so` rule to link `$(GOOSE_O)`:
 ```make
-$(TARGETS) : $(ANDROIDSRCS) $(CNFGSRCS) $(GOOSE_O)
-	$(CC_ARM64) ... -o $@ $(filter-out $(GOOSE_C),$(ANDROIDSRCS)) $(CNFGSRCS) $(GOOSE_O) ...
+$(BUILD_DIR)/makecapk/lib/arm64-v8a/lib$(APPNAME).so : $(ANDROIDSRCS) $(GOOSE_O)
+	mkdir -p $(BUILD_DIR)/makecapk/lib/arm64-v8a
+	$(CC_ARM64) $(CFLAGS) $(CFLAGS_ARM64) -o $@ \
+		$(filter-out $(GOOSE_C),$(ANDROIDSRCS)) $(GOOSE_O) \
+		-L$(NDK)/toolchains/llvm/prebuilt/$(OS_NAME)/sysroot/usr/lib/aarch64-linux-android/$(ANDROIDVERSION) $(LDFLAGS)
 ```
 
 ### Quirk 3: `ANativeActivity_onCreate` must be defined
 
-Android's `NativeActivity` looks for `ANativeActivity_onCreate` in the app's native library. rawdrawandroid's `android_native_app_glue.c` provides this symbol. If it's missing (wrong build target, wrong `.so`), the app crashes instantly with:
+Android's `NativeActivity` looks for `ANativeActivity_onCreate` in the app's native library. rawdrawandroid's `android_native_app_glue.c` provides this symbol (linked via `-uANativeActivity_onCreate`). If it's missing (wrong build target, wrong `.so`), the app crashes instantly with:
 
 ```
 java.lang.UnsatisfiedLinkError: Unable to load native library
@@ -92,20 +104,22 @@ This crash happens **before any Goose code runs** — there's no stack trace, no
 
 Goose's `f32` type doesn't reliably cross the FFI boundary on ARM64. Float arguments can land in the wrong registers or be widened/truncated unexpectedly between the Goose calling convention and C's.
 
-**Fix applied:** `calc_bridge.goose` uses **integer-only FFI**. `goose_draw_rect` takes `i32` args; `main.c` casts them to `float` for `CNFGTackRectangle`:
-```c
-void goose_draw_rect(int x1, int y1, int x2, int y2) {
-    CNFGTackRectangle((float)x1, (float)y2, (float)x2, (float)y2);
-}
-```
-
-Text drawing uses a byte-by-byte `i32` protocol (`goose_text_append(c)`) — no pointers or slices cross the boundary.
+**Fix applied:** Both `calc_bridge.goose` and `fbw_bridge.goose` use **integer-only FFI**:
+* `goose_draw_rect(i32, i32, i32, i32)` casts to `float` inside `main.c`:
+  ```c
+  void goose_draw_rect(int x1, int y1, int x2, int y2) {
+      CNFGTackRectangle((float)x1, (float)y1, (float)x2, (float)y2);
+  }
+  ```
+* FBW passes fixed-point units: camera/world positions in milli-units (`mm`), angles in milliradians (`mrad`), colors/packed quads as `u32`/`i32`.
+* Text uses a byte-by-byte `i32` protocol (`goose_text_append(c)`) — no pointers or slices cross the boundary; C strings (data path, crash text) are passed as raw `u64` addresses and converted with `ffi::cstr`.
+* `calc_bridge.goose` still contains legacy unused declarations for raw float CNFG functions (`CNFGTackRectangle`, `CNFGDrawText`); don't use them for new code.
 
 ### Quirk 5: Goose struct layout in C header
 
-`calc_main.h` defines Goose structs with C-compatible layouts (`gs_i32`, `gs_f64`, packed structs via `#pragma pack(push, 1)`). Any change to a Goose struct field order or type changes the C layout. If `calc_main.h` is not regenerated after editing `calc_main.goose`, C reads/wrong offsets → silent memory corruption.
+`calc_main.h` defines Goose structs with C-compatible layouts (`gs_i32`, `gs_f64`, packed structs via `#pragma pack(push, 1)`). Any change to a Goose struct field order or type changes the C layout. If `calc_main.h` is not regenerated after editing Goose sources, C reads wrong offsets → silent memory corruption.
 
-**Rule:** Always regenerate `calc_main.h` and `calc_main.c` together after editing any Goose file imported by `calc_main.goose`.
+**Rule:** Always regenerate `calc_main.h` and `calc_main.c` together after editing any Goose file imported by `calc_main.goose` (the Makefile does this automatically when any `src/*.goose` changes).
 
 ### Quirk 6: No debug symbols = invisible crashes
 
@@ -115,7 +129,7 @@ Release builds strip symbol tables from `.so` files. When a native crash occurs:
 - No source file/line info without unstripped symbols + `addr2line`
 - The crash reporter captures fault address, PC, LR, SP — but **not** a full backtrace
 
-**Workaround:** The crash reporter writes `signal:`, `fault:`, `pc:`, `lr:`, `sp:` hex values. To decode them, you need the unstripped `.so` and `aarch64-linux-android-addr2line`.
+**Workaround:** The crash reporter writes `signal:`, `fault:`, `pc:`, `lr:`, `sp:` hex values to `crash.log`. To decode them, you need the unstripped `.so` and `aarch64-linux-android-addr2line`.
 
 ---
 
@@ -128,7 +142,7 @@ Release builds strip symbol tables from `.so` files. When a native crash occurs:
 | **Installer rejection** | "App not installed" / "Parse error" | Exact reason (signature conflict, minSdk mismatch, corrupt ZIP, missing permissions) |
 | **NativeActivity load failure** | App closes instantly | `ANativeActivity_onCreate` missing, wrong `.so` architecture, missing dependencies |
 | **Goose FFI symbol missing** | Crashes on first touch/draw | Which `extern fn` resolved to NULL, whether `calc_main.o` was linked |
-| **Native segfault in CNFG** | "Process: com.goosecalc.app" | Faulting instruction, register state, which C function was executing |
+| **Native segfault in CNFG/GL** | "Process: com.goosecalc.app" | Faulting instruction, register state, which C function was executing |
 | **Stack overflow** | Silent process death | Stack depth, which recursion triggered it |
 | **Memory exhaustion** | Process killed by OOM killer | Available memory, other apps' memory usage |
 
@@ -148,6 +162,8 @@ This tells you **what** faulted and **where** (PC), but not:
 - What Goose function called into C (no Goose frame info in native signal context)
 - What led to the fault (no call stack)
 - Whether it was a null deref, out-of-bounds access, or alignment fault
+
+Note: the current startup check in `main.c` displays the viewer for any non-empty `crash.log`, including a startup-marker-only log after an OS kill (see [crash-reporter.md](crash-reporter.md)).
 
 ### What `adb logcat` reveals (without it, you're blind)
 
@@ -169,7 +185,7 @@ Without logcat:
 
 ### The "silent uninstall" problem
 
-On Android 10, if an APK fails signature verification, the package installer simply says **"App not installed"** with no details. There's no log entry, no crash report, nothing the app can write — because the app was never loaded. The only way to diagnose:
+On Android 10+, if an APK fails signature verification, the package installer simply says **"App not installed"** with no details. There's no log entry, no crash report, nothing the app can write — because the app was never loaded. The only way to diagnose:
 1. `adb logcat` during install attempt
 2. `adb install -r goosecalc.apk` to see the exact error
 3. `apksigner verify --verbose goosecalc.apk` to confirm signature validity on the build machine
@@ -183,7 +199,7 @@ When GooseCalc won't install or crashes on launch:
 ```
 □ apksigner verify --verbose goosecalc.apk          # Is the APK signed correctly?
 □ unzip -l goosecalc.apk | grep "\.so"              # Is libgoosecalc.so present?
-□ nm -D libgoosecalc.so | grep " T goose_"          # Are Goose exports visible?
+□ nm -D libgoosecalc.so | grep -E " T (goose_|fbw_)" # Are Goose/FBW exports visible?
 □ nm -D libgoosecalc.so | grep "ANativeActivity"    # Is the NativeActivity entry present?
 □ adb install -r goosecalc.apk                      # What does the installer say?
 □ adb logcat | grep -i goosecalc                    # Any native crash traces?
@@ -203,11 +219,12 @@ The crash reporter can't help — the app never ran. Check signature validity, k
 
 | Issue | Fix |
 |-------|-----|
-| `-fvisibility=hidden` hiding Goose exports | `__attribute__((visibility("default")))` on all C accessors |
-| `calc_main.o` not linked into `.so` | Makefile override links `$(GOOSE_O)` into `$(TARGETS)` |
-| ARM64 f32 FFI bug | Integer-only FFI: `i32` args cast to `float` in C |
-| `ANativeActivity_onCreate` missing | rawdrawandroid's `android_native_app_glue.c` provides it |
-| Crashes invisible without logcat | Signal handler writes fault/PC/LR/SP to `crash.log` in external storage |
+| `-fvisibility=hidden` hiding C bridge exports | `__attribute__((visibility("default")))` on all C functions Goose calls |
+| `calc_main.o` not linked into `.so` | Root Makefile override links `$(GOOSE_O)` into `$(BUILD_DIR)/makecapk/lib/arm64-v8a/lib$(APPNAME).so` |
+| ARM64 f32 FFI bug | Integer-only FFI in both bridges; fixed-point units/quad packing; `i32` text protocol |
+| `fbw_gl.c` renderer symbols | Linked via `SRC := main.c crash.c fbw_gl.c`; all `fbw_gl_*` functions have default visibility |
+| `ANativeActivity_onCreate` missing | rawdrawandroid's `android_native_app_glue.c` provides it (`-uANativeActivity_onCreate`) |
+| Crashes invisible without logcat | Signal handler writes fault/PC/LR/SP to `crash.log` in external storage when available |
 | Install rejection gives no reason | `adb install -r` + `apksigner verify` for diagnosis |
 | Back key kills app on release | `HandleKey` checks `bDown` — acts only on key down |
 | Background→foreground freeze | `CNFGHandleInput()` called before `window == NULL` guard — always drains ALooper |
