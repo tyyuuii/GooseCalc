@@ -4,7 +4,7 @@ GooseCalc is a lightweight Android calculator built with the **Goose systems lan
 
 ## Project Status
 
-**Latest release: v0.4.8 (2026-11-27)** — Fractal Block World content round. Versioning is tracked by git tags; pushing a `v*` tag triggers the GitHub Actions build and release workflow producing `goosecalc.apk`.
+**Latest release: v0.4.9** — calculator UI redesign and Sudoku improvements. Versioning is tracked by git tags; pushing a `v*` tag triggers the GitHub Actions build and release workflow producing `goosecalc.apk`.
 
 ## Documentation Index
 
@@ -31,7 +31,7 @@ Additional root-level references:
 | Graphics (3D) | **fbw_gl.c** (OpenGL ES 2.0, GLSL ES 1.00) | VBO chunk meshing, shaders, AO, lighting, LOD, dynamic FX |
 | Font rendering | **font8x8** (bitmap font) | Proportional bitmap text rendering via i32 staging protocol |
 | Audio | **OpenSL ES** + **minimp3** | Click/SFX feedback and looping embedded BGM |
-| Persistence | **C save stream** | Checksummed atomic FBW save (`fbw_save.bin`) |
+| Persistence | **Goose `os` + C save stream** | Atomic `history.txt`/`settings.txt`/`sudoku.txt`; checksummed atomic FBW save (`fbw_save.bin`) |
 | Crash capture | **C signal handlers** | SIGSEGV/SIGABRT/SIGBUS/SIGFPE/SIGILL |
 | Build system | **GNU Make** + **Android NDK** | Cross-compilation for arm64-v8a |
 | APK packaging | **rawdrawandroid Makefile** | aapt/zip, zipalign, apksigner |
@@ -39,7 +39,7 @@ Additional root-level references:
 ## Key Design Decisions
 
 - **Two FFI boundaries**: only `calc_bridge.goose` and `fbw_bridge.goose` import `ffi`. All other Goose modules are pure.
-- **Only `calc_main.goose` exports functions** to C (`goose_handle_pointer`, `goose_handle_touch`, `goose_draw`, `goose_handle_back`, `goose_force_resize`, `goose_handle_suspend`, `goose_is_fbw`; compiler generates `goose_init`/`goose_exit`).
+- **Only `calc_main.goose` exports functions** to C (`goose_handle_pointer`, `goose_handle_touch`, `goose_draw`, `goose_handle_back`, `goose_handle_key`, `goose_force_resize`, `goose_handle_suspend`, `goose_is_fbw`; compiler generates `goose_init`/`goose_exit`).
 - **Integer-only FFI**: no floats, slices, or structs cross the boundary; positions use milli-units, angles milliradians, quads packed `u32`, text is sent byte-by-byte as `i32`.
 - **Crash logs in external storage**: written to `externalDataPath` when available so they're visible in any file manager (no ADB required).
 - **v1+v2+v3 signing**: the APK is signed with `apksigner` using `my-release-key.keystore`; same keystore required for upgrades.

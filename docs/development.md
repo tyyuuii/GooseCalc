@@ -19,9 +19,11 @@ make \
   CFLAGS_ARM64="-target aarch64-linux-android29"
 ```
 
-Typecheck Goose sources (always target the root module):
+Typecheck Goose sources (always target the root module) and keep calculator Goose sources formatted:
 
 ```bash
+goose format src/calc_*.goose
+goose format --check src/calc_*.goose
 goose check src/calc_main.goose
 ```
 
@@ -134,8 +136,8 @@ adb install -r goosecalc.apk             # Install on device
 
 ## Release Process
 
-1. Commit changes on `main` and verify `goose check src/calc_main.goose` (0 errors).
-2. Update docs/changelog as needed. There is no `VERSION` file — the version is the git tag (currently `v0.4.8`).
+1. Commit changes on `main` and verify `goose format --check src/calc_*.goose` and `goose check src/calc_main.goose` (0 errors).
+2. Update docs/changelog as needed. There is no `VERSION` file — the version is the git tag (currently `v0.4.9`).
 3. Ensure CI signing secrets are configured (`KEYSTORE_BASE64` etc.) so the APK keeps the same signature.
 4. Tag and push:
    ```bash
@@ -151,14 +153,13 @@ adb install -r goosecalc.apk             # Install on device
 |-------|-----------|
 | Goose f32 FFI bug on ARM64 | Integer-only FFI wrappers; cast to float in C shims (`goose_draw_rect`, GL calls) |
 | Crash viewer flags startup-only log after OS kill | Known detection limitation; docs describe actual behavior, filtering on `signal:` not yet implemented |
-| Calculator/Sudoku state not persisted | History save/load stubbed; only FBW has save/load (`fbw_save.bin`) |
-| History panel not scrollable | Shows newest entries that fit; older entries stay in the 32-entry ring buffer |
+| Sudoku file corruption | `sudoku.txt` validation falls back to a fresh puzzle with the difficulty picker; history skips malformed lines |
 | FBW click SFX kind 0 dropped | `fbw_sound_fx` rejects `kind <= 0`, so `fbw_sound_fx(SFX_CLICK)` queued by FBW UI code is silent; kind 0 is the click slot used by `sound_click()` outside FBW |
 | APK includes `calc_main.o` | Root Makefile writes the Goose object under `makecapk/lib/arm64-v8a/`, which rawdrawandroid zips; runtime is unaffected but the APK is larger (see [build.md](build.md#verification)) |
 | FBW SFX queue drops overlapping sounds | `queue_sfx` keeps only the highest pending kind (single OpenSL ES player) |
 | CI APK signature changes every build | Set `KEYSTORE_BASE64`/`KEYSTORE_PASSWORD`/`KEY_ALIAS` repository secrets |
 | Signature conflict on upgrade | Uninstall first, or sign with the same keystore |
-| Back key fires on press AND release | `HandleKey` checks `bDown` — only acts on key down |
+| Back key fires on press AND release | `HandleKey` checks `bDown` — only acts on key down; printable Unicode is offset by 10000 in `CNFGEGLDriver.c` so `'C'` (67) cannot collide with `KEYCODE_DEL` (67) |
 | ALooper not drained while `window == NULL` | `CNFGHandleInput()` called before `window == NULL` guard — prevents background→foreground freeze |
 | `goose check src/calc_state.goose` fails | Cross-module helpers rely on root imports; always check `src/calc_main.goose` |
 

@@ -418,7 +418,9 @@ int32_t handle_input(struct android_app* app, AInputEvent* event)
 #else
 		int unicode = AndroidGetUnicodeChar( code, AMotionEvent_getMetaState( event ) );
 		if( unicode )
-			HandleKey( unicode, AKeyEvent_getAction(event) );
+			// Offset printable unicode so main.c can distinguish it from named
+			// Android keycodes (e.g. unicode 'C'=67 vs KEYCODE_DEL=67).
+			HandleKey( 10000 + unicode, !AKeyEvent_getAction(event) );
 		else
 		{
 			HandleKey( code, !AKeyEvent_getAction(event) );

@@ -6,11 +6,16 @@ import calc_state;
 import calc_history;
 import calc_format;
 import calc_dispatch;
+import calc_storage;
 
 const CALC_BG_TOP:    u32 = 0x0A101DFF;
 const CALC_BG_BOTTOM: u32 = 0x1A2740FF;
 const CALC_BG_BANDS:  i32 = 14;
 const CALC_ACCENT:    u32 = 0x38BDF8FF;
+
+const LIGHT_BG_TOP:    u32 = 0xEAF2FFFF;
+const LIGHT_BG_BOTTOM: u32 = 0xD7E4F7FF;
+const LIGHT_ACCENT:    u32 = 0x2563EBFF;
 
 fn text_centered_in(r: const Rect&, s: u8[>..], scale: i32) {
     // Exact pixel width from the baked bitmap font (proportional advances)
@@ -122,7 +127,98 @@ fn calc_button_scale(bw: i32, bh: i32, lbl: u8[>..]) -> i32 {
     return scale;
 }
 
-fn draw_button(lay: const Layout&, i: i32, pressed: bool) {
+fn calc_button_colors(i: i32, pressed: bool, theme: i32, fill: u32&, border: u32&, text_col: u32&) {
+    var cat: i32 = 0; // 0 digit, 1 op, 2 eq, 3 ac, 4 util, 5 slate, 6 memory, 7 teal, 8 settings, 9 sci
+    if i == 3 || i == 7 || i == 11 || i == 15 || i == 29 {
+        cat = 1;
+    } else if i == 14 {
+        cat = 2;
+    } else if i == 16 {
+        cat = 3;
+    } else if i == 18 || i == 19 {
+        cat = 4;
+    } else if i == 20 || i == 21 {
+        cat = 5;
+    } else if i >= 22 && i <= 25 {
+        cat = 6;
+    } else if i == 17 || i == 26 || i == 27 {
+        cat = 7;
+    } else if i == 28 {
+        cat = 8;
+    } else if i >= 30 && i <= 40 {
+        cat = 9;
+    }
+
+    if theme == 1 {
+        // Light theme: crisp white digits + saturated colored keys with white/dark text.
+        if cat == 1 {
+            if pressed { fill = 0x1E40AFFF; border = 0x93C5FDFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x2563EBFF; border = 0x1D4ED8FF; text_col = 0xFFFFFFFF; }
+        } else if cat == 2 {
+            if pressed { fill = 0xD97706FF; border = 0xFDE68AFF; text_col = 0x1B1205FF; }
+            else { fill = 0xF59E0BFF; border = 0xD97706FF; text_col = 0x1B1205FF; }
+        } else if cat == 3 {
+            if pressed { fill = 0xB91C1CFF; border = 0xFCA5A5FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0xDC2626FF; border = 0xB91C1CFF; text_col = 0xFFFFFFFF; }
+        } else if cat == 4 {
+            if pressed { fill = 0xC2410CFF; border = 0xFED7AAFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0xEA580CFF; border = 0xC2410CFF; text_col = 0xFFFFFFFF; }
+        } else if cat == 5 {
+            if pressed { fill = 0x475569FF; border = 0x94A3B8FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x64748BFF; border = 0x475569FF; text_col = 0xFFFFFFFF; }
+        } else if cat == 6 {
+            if pressed { fill = 0x5B21B6FF; border = 0xC4B5FDFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x7C3AEDFF; border = 0x6D28D9FF; text_col = 0xFFFFFFFF; }
+        } else if cat == 7 {
+            if pressed { fill = 0x0F766EFF; border = 0x99F6E4FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x0D9488FF; border = 0x0F766EFF; text_col = 0xFFFFFFFF; }
+        } else if cat == 8 {
+            if pressed { fill = 0x4B5563FF; border = 0xD1D5DBFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x6B7280FF; border = 0x4B5563FF; text_col = 0xFFFFFFFF; }
+        } else if cat == 9 {
+            if pressed { fill = 0x3730A3FF; border = 0xC7D2FEFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x4F46E5FF; border = 0x4338CAFF; text_col = 0xFFFFFFFF; }
+        } else {
+            if pressed { fill = 0xDCE7F5FF; border = 0x60A5FAFF; text_col = 0x0B1220FF; }
+            else { fill = 0xFFFFFFFF; border = 0xCBD5E1FF; text_col = 0x0F172AFF; }
+        }
+    } else {
+        // Dark theme: existing navy look with expanded categories.
+        if cat == 1 {
+            if pressed { fill = 0x2E7DC0FF; border = 0xBAE6FDFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x1B4E80FF; border = 0x3B8FD4FF; text_col = 0xE0F2FEFF; }
+        } else if cat == 2 {
+            if pressed { fill = 0xFFC86BFF; border = 0xFFF4D6FF; text_col = 0x1A1104FF; }
+            else { fill = 0xE29A2EFF; border = 0xFFCB7AFF; text_col = 0x1B1205FF; }
+        } else if cat == 3 {
+            if pressed { fill = 0xBB4C59FF; border = 0xFFB4BEFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x8F3B47FF; border = 0xD96B78FF; text_col = 0xFFE4E8FF; }
+        } else if cat == 4 {
+            if pressed { fill = 0xA84A35FF; border = 0xFFC2A8FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x7A352AFF; border = 0xE08A6AFF; text_col = 0xFFE6D6FF; }
+        } else if cat == 5 {
+            if pressed { fill = 0x475569FF; border = 0x94A3B8FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x334155FF; border = 0x64748BFF; text_col = 0xE2E8F0FF; }
+        } else if cat == 6 {
+            if pressed { fill = 0x6A3BA3FF; border = 0xD0B0FFFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x4C2A78FF; border = 0x9B6AD6FF; text_col = 0xF3E8FFFF; }
+        } else if cat == 7 {
+            if pressed { fill = 0x1C98A3FF; border = 0x9BF2F8FF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x126A72FF; border = 0x2DC4D0FF; text_col = 0xE6FDFFFF; }
+        } else if cat == 8 {
+            if pressed { fill = 0x505D70FF; border = 0xC2CEDAFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x3A4453FF; border = 0x8A97AAFF; text_col = 0xE7ECF3FF; }
+        } else if cat == 9 {
+            if pressed { fill = 0x4640A0FF; border = 0xB7B1FFFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x2E2A6EFF; border = 0x7C74E0FF; text_col = 0xE8E5FFFF; }
+        } else {
+            if pressed { fill = 0x3B4D68FF; border = 0x93C5FDFF; text_col = 0xFFFFFFFF; }
+            else { fill = 0x1E293BFF; border = 0x3A4B62FF; text_col = 0xF1F5F9FF; }
+        }
+    }
+}
+
+fn draw_button(lay: const Layout&, i: i32, pressed: bool, theme: i32) {
     let r = &lay.buttons[i];
     let lbl = label_for(i);
     if lbl.len == 0 { return; }
@@ -133,76 +229,26 @@ fn draw_button(lay: const Layout&, i: i32, pressed: bool) {
     let y2 = r.y2 as i32;
     let bw = x2 - x1;
     let bh = y2 - y1;
+    if bw <= 2 || bh <= 2 { return; }
     let min_btn = if bw < bh { bw } else { bh };
     let rad = calc_clamp_i((min_btn * 17) / 100, 10, 34);
     let t = calc_clamp_i(rad / 8, 2, 4);
 
-    let is_op = i == 3 || i == 7 || i == 11 || i == 15;
-    let is_eq = i == 14;
-    let is_clear = i == 16;
-    let is_hist = i == 17;
-
-    var fill: u32 = 0x1E293BFF;
-    var border: u32 = 0x3A4B62FF;
+    var fill:     u32 = 0x1E293BFF;
+    var border:   u32 = 0x3A4B62FF;
     var text_col: u32 = 0xF1F5F9FF;
-    if is_op {
-        if pressed {
-            fill = 0x2E7DC0FF;
-            border = 0xBAE6FDFF;
-            text_col = 0xFFFFFFFF;
-        } else {
-            fill = 0x1B4E80FF;
-            border = 0x3B8FD4FF;
-            text_col = 0xE0F2FEFF;
-        }
-    } else if is_eq {
-        if pressed {
-            fill = 0xFFC86BFF;
-            border = 0xFFF4D6FF;
-            text_col = 0x1A1104FF;
-        } else {
-            fill = 0xE29A2EFF;
-            border = 0xFFCB7AFF;
-            text_col = 0x1B1205FF;
-        }
-    } else if is_clear {
-        if pressed {
-            fill = 0xBB4C59FF;
-            border = 0xFFB4BEFF;
-            text_col = 0xFFFFFFFF;
-        } else {
-            fill = 0x8F3B47FF;
-            border = 0xD96B78FF;
-            text_col = 0xFFE4E8FF;
-        }
-    } else if is_hist {
-        if pressed {
-            fill = 0x1C98A3FF;
-            border = 0x9BF2F8FF;
-            text_col = 0xFFFFFFFF;
-        } else {
-            fill = 0x126A72FF;
-            border = 0x2DC4D0FF;
-            text_col = 0xE6FDFFFF;
-        }
-    } else {
-        if pressed {
-            fill = 0x3B4D68FF;
-            border = 0x93C5FDFF;
-            text_col = 0xFFFFFFFF;
-        } else {
-            fill = 0x1E293BFF;
-            border = 0x3A4B62FF;
-            text_col = 0xF1F5F9FF;
-        }
-    }
+    calc_button_colors(i, pressed, theme, fill, border, text_col);
 
     // Subtle drop shadow (reduced while pressed so the key feels pushed in).
     let sh_off = if pressed { calc_clamp_i(bh / 80, 1, 4) } else { calc_clamp_i(bh / 28, 4, 12) };
-    calc_rounded_rect(x1, y1 + sh_off, x2, y2 + sh_off, rad, 0x00000055);
+    let shadow: u32 = if theme == 1 { 0x0F172A33 } else { 0x00000055 };
+    calc_rounded_rect(x1, y1 + sh_off, x2, y2 + sh_off, rad, shadow);
     calc_rounded_card(x1, y1, x2, y2, rad, fill, border, t);
 
-    let scale = calc_button_scale(bw, bh, copy(lbl));
+    var scale = calc_button_scale(bw, bh, copy(lbl));
+    while scale > 1 && text_width(copy(lbl), scale) > (bw * 84) / 100 {
+        scale -= 1;
+    }
     let tw = text_width(copy(lbl), scale);
     let tx = (x1 + x2) / 2 - tw / 2;
     let ty = (y1 + y2) / 2 - (8 * scale) / 2;
@@ -219,41 +265,107 @@ fn calc_draw_background(w: i32, h: i32) {
     }
 }
 
-fn calc_draw_display(lay: const Layout&, state: const CalcState&) {
-    let card = calc_display_card(lay.width, lay.height);
+fn calc_draw_background_theme(w: i32, h: i32, theme: i32) {
+    if theme != 1 {
+        calc_draw_background(w, h);
+        return;
+    }
+    for k in 0..CALC_BG_BANDS {
+        let y1 = (h * (k as i32)) / CALC_BG_BANDS;
+        let y2 = (h * ((k + 1) as i32)) / CALC_BG_BANDS;
+        set_color(calc_mix_color(LIGHT_BG_TOP, LIGHT_BG_BOTTOM, k as i32, CALC_BG_BANDS - 1));
+        draw_rect(0, y1, w, y2);
+    }
+}
+
+fn calc_append_two_digits(out: u8[>..]&, v: i32) {
+    var n = v;
+    if n < 0 { n = 0; }
+    if n > 99 { n = 99; }
+    out.push(((n / 10) as u8) + '0');
+    out.push(((n % 10) as u8) + '0');
+}
+
+fn calc_draw_display(lay: const Layout&, state: const CalcState&, theme: i32) {
+    let card = lay.display;
     let cx1 = card.x1 as i32;
     let cy1 = card.y1 as i32;
     let cx2 = card.x2 as i32;
     let cy2 = card.y2 as i32;
     let cw = cx2 - cx1;
     let ch = cy2 - cy1;
+    if cw <= 4 || ch <= 4 { return; }
     let min_c = if cw < ch { cw } else { ch };
-    let rad = calc_clamp_i((min_c * 12) / 100, 12, 28);
-    let sh_off = calc_clamp_i(ch / 18, 4, 12);
+    let rad = calc_clamp_i((min_c * 12) / 100, 10, 28);
+    let sh_off = calc_clamp_i(ch / 18, 3, 12);
 
-    calc_rounded_rect(cx1, cy1 + sh_off, cx2, cy2 + sh_off, rad, 0x00000055);
-    calc_rounded_card(cx1, cy1, cx2, cy2, rad, 0x0B1320FF, 0x2D4058FF, 2);
+    let shadow:      u32 = if theme == 1 { 0x0F172A33 } else { 0x00000055 };
+    let card_fill:   u32 = if theme == 1 { 0xFFFFFFFF } else { 0x0B1320FF };
+    let card_border: u32 = if theme == 1 { 0xC3D2E6FF } else { 0x2D4058FF };
+    calc_rounded_rect(cx1, cy1 + sh_off, cx2, cy2 + sh_off, rad, shadow);
+    calc_rounded_card(cx1, cy1, cx2, cy2, rad, card_fill, card_border, 2);
 
-    let pad_x = calc_clamp_i((ch * 10) / 100, 16, 40);
-    let pad_y = calc_clamp_i((ch * 12) / 100, 14, 40);
-    let label_scale = calc_clamp_i(ch / 90, 2, 3);
-    let label_h = label_scale * 8;
+    var pad_x = calc_clamp_i((ch * 10) / 100, 8, 40);
+    if pad_x > cw / 8 {
+        pad_x = cw / 10;
+        if pad_x < 4 { pad_x = 4; }
+    }
+    var pad_y = calc_clamp_i((ch * 12) / 100, 6, 40);
+    if pad_y > ch / 4 { pad_y = ch / 8; }
     let lx = cx1 + pad_x;
     let ly = cy1 + pad_y;
+    let inner_left = cx1 + pad_x;
+    let inner_right = cx2 - pad_x;
 
-    // Small accent + muted app label
-    set_color(CALC_ACCENT);
-    draw_rect(lx, ly + 2, lx + 4, ly + label_h - 2);
-    set_color(0x8FA3B8FF);
-    draw_text(lx + 12, ly, "GOOSECALC", label_scale);
+    // Small accent + app label, auto-shrunk to fit narrow cards.
+    var label_scale = calc_clamp_i(ch / 90, 2, 3);
+    let hdr_avail = inner_right - lx - 12;
+    while label_scale > 1 && text_width("GOOSECALC", label_scale) > hdr_avail {
+        label_scale -= 1;
+    }
+    var label_h: i32 = 0;
+    var hdr_right = lx;
+    if text_width("GOOSECALC", label_scale) <= hdr_avail {
+        label_h = label_scale * 8;
+        set_color(if theme == 1 { LIGHT_ACCENT } else { CALC_ACCENT });
+        draw_rect(lx, ly + 2, lx + 4, ly + label_h - 2);
+        let label_col: u32 = if theme == 1 { 0x475569FF } else { 0x8FA3B8FF };
+        set_color(label_col);
+        draw_text(lx + 12, ly, "GOOSECALC", label_scale);
+        hdr_right = lx + 12 + text_width("GOOSECALC", label_scale);
+    }
 
-    let gap_lbl = calc_clamp_i(ch / 40, 6, 14);
+    // Memory indicator "M" if memory is set and there is room.
+    if state.has_memory && label_h > 0 {
+        let mw = text_width("M", label_scale);
+        let mx = hdr_right + 10;
+        if mx + mw <= inner_right {
+            set_color(if theme == 1 { 0x7C3AEDFF } else { 0xC4B5FDFF });
+            draw_text(mx, ly, "M", label_scale);
+            hdr_right = mx + mw;
+        }
+    }
+
+    // Local wall clock HH:MM right-aligned if there is room.
+    let hhmm = local_hhmm();
+    if hhmm > 0 && label_h > 0 {
+        var tbuf: u8[>..] = [];
+        calc_append_two_digits(tbuf, hhmm / 100);
+        tbuf.push(':');
+        calc_append_two_digits(tbuf, hhmm % 100);
+        let tw = text_width(copy(tbuf), label_scale);
+        let tx = inner_right - tw;
+        if tx >= hdr_right + 10 && tx >= lx {
+            set_color(if theme == 1 { 0x64748BFF } else { 0xA9B8CCFF });
+            draw_text(tx, ly, copy(tbuf), label_scale);
+        }
+    }
+
+    let gap_lbl = if label_h > 0 { calc_clamp_i(ch / 40, 4, 14) } else { 0 };
     let res_top = ly + label_h + gap_lbl;
     let res_bottom = cy2 - pad_y;
     var avail_h = res_bottom - res_top;
-    if avail_h < 16 { avail_h = 16; }
-    let inner_left = cx1 + pad_x;
-    let inner_right = cx2 - pad_x;
+    if avail_h < 8 { avail_h = 8; }
     var max_w = inner_right - inner_left;
     if max_w < 16 { max_w = 16; }
 
@@ -274,25 +386,76 @@ fn calc_draw_display(lay: const Layout&, state: const CalcState&) {
     if dx < inner_left { dx = inner_left; }
     let dy = res_top + (avail_h - glyph_h) / 2;
     if has_error(state) {
-        set_color(0xFF7B7BFF);
+        set_color(if theme == 1 { 0xDC2626FF } else { 0xFF7B7BFF });
     } else {
-        set_color(0xF8FAFCFF);
+        set_color(if theme == 1 { 0x0F172AFF } else { 0xF8FAFCFF });
     }
     draw_text(dx, dy, copy(disp_slice), scale);
 }
 
-fn draw_calculator(lay: const Layout&, state: const CalcState&, highlight: i32) {
-    calc_draw_background(lay.width, lay.height);
-    calc_draw_display(lay, state);
+fn draw_calculator(lay: const Layout&, state: const CalcState&, highlight: i32, theme: i32) {
+    calc_draw_background_theme(lay.width, lay.height, theme);
+    calc_draw_display(lay, state, theme);
     for i in 0..BTN_ACTIVE {
-        draw_button(lay, i, i == highlight);
+        draw_button(lay, i, i == highlight, theme);
     }
 }
 
-fn draw_history(lay: const Layout&, hist: const History&) {
+fn draw_flat_button(r: const Rect&, lbl: u8[>..], fill: u32, border: u32, text_col: u32) {
+    let x1 = r.x1 as i32;
+    let y1 = r.y1 as i32;
+    let x2 = r.x2 as i32;
+    let y2 = r.y2 as i32;
+    let bw = x2 - x1;
+    let bh = y2 - y1;
+    if bw <= 2 || bh <= 2 || lbl.len == 0 { return; }
+    let min_btn = if bw < bh { bw } else { bh };
+    let rad = calc_clamp_i((min_btn * 20) / 100, 6, 16);
+    let t = calc_clamp_i(rad / 8, 1, 3);
+    calc_rounded_card(x1, y1, x2, y2, rad, fill, border, t);
+    var scale = calc_button_scale(bw, bh, copy(lbl));
+    while scale > 1 && text_width(copy(lbl), scale) > (bw * 82) / 100 {
+        scale -= 1;
+    }
+    set_color(text_col);
+    text_centered_in(r, copy(lbl), scale);
+}
+
+fn draw_overlay_close(lay: const Layout&, theme: i32) {
+    let cr = hist_close_rect(lay);
+    let fill:   u32 = if theme == 1 { 0xDC2626FF } else { 0xB82E3BFF };
+    let border: u32 = if theme == 1 { 0xB91C1CFF } else { 0xFF8A94FF };
+    draw_flat_button(cr, "X", fill, border, 0xFFFFFFFF);
+}
+
+fn hist_append_int(out: u8[>..]&, v: i32) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    var n = v;
+    if n < 0 {
+        out.push('-');
+        n = -n;
+    }
+    var digits: u8[12] = [0; 12];
+    var count = 0;
+    while n > 0 && count < 12 {
+        digits[count] = ((n % 10) as u8) + '0';
+        count += 1;
+        n /= 10;
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+fn draw_history(lay: const Layout&, hist: const History&, ui: const UIState&, theme: i32) {
     let w = lay.width;
     let h = lay.height;
-    set_color(0x030710CC);
+    let is_light = theme == 1;
+    set_color(if is_light { 0x0F172A99 } else { 0x030710CC });
     draw_rect(0, 0, w, h);
 
     let p = &lay.hist_panel;
@@ -302,102 +465,290 @@ fn draw_history(lay: const Layout&, hist: const History&) {
     let py2 = p.y2 as i32;
     let pw = px2 - px1;
     let ph = py2 - py1;
+    if pw <= 8 || ph <= 8 { return; }
     let min_p = if pw < ph { pw } else { ph };
     let rad = calc_clamp_i((min_p * 5) / 100, 18, 32);
     let sh_off = calc_clamp_i(ph / 80, 5, 12);
-    calc_rounded_rect(px1, py1 + sh_off, px2, py2 + sh_off, rad, 0x00000066);
-    calc_rounded_card(px1, py1, px2, py2, rad, 0x111A28FF, 0x334860FF, 3);
+    let panel_fill:   u32 = if is_light { 0xF8FAFCFF } else { 0x111A28FF };
+    let panel_border: u32 = if is_light { 0xC3D2E6FF } else { 0x334860FF };
+    let title_col:    u32 = if is_light { 0x0F172AFF } else { 0xF8FAFCFF };
+    let sep_col:      u32 = if is_light { 0xD7E0ECFF } else { 0x2B3D54FF };
+    let accent:       u32 = if is_light { LIGHT_ACCENT } else { CALC_ACCENT };
+    let muted:        u32 = if is_light { 0x64748BFF } else { 0x8FA3B8FF };
+    let shadow:       u32 = if is_light { 0x0F172A33 } else { 0x00000066 };
+    calc_rounded_rect(px1, py1 + sh_off, px2, py2 + sh_off, rad, shadow);
+    calc_rounded_card(px1, py1, px2, py2, rad, panel_fill, panel_border, 3);
 
     let pad_px = PAD as i32;
-    let title_scale = SCALE_HIST;
+    let clr_r = hist_clear_rect(lay);
+    let close_r = hist_close_rect(lay);
+    let title_x = px1 + pad_px + 12;
+    let title_limit_f = if clr_r.x1 < close_r.x1 { clr_r.x1 } else { close_r.x1 };
+    let title_avail = (title_limit_f as i32) - 8 - title_x;
+    var title_scale = SCALE_HIST;
+    while title_scale > 1 && text_width("History", title_scale) > title_avail {
+        title_scale -= 1;
+    }
     let title_h = title_scale * 8;
     let title_y = py1 + pad_px;
-    set_color(CALC_ACCENT);
-    draw_rect(px1 + pad_px, title_y + 2, px1 + pad_px + 4, title_y + title_h - 2);
-    set_color(0xF8FAFCFF);
-    draw_text(px1 + pad_px + 12, title_y, "History", title_scale);
-    set_color(0x2B3D54FF);
-    draw_rect(px1 + pad_px, py1 + 56, px2 - pad_px, py1 + 58);
+    if text_width("History", title_scale) <= title_avail {
+        set_color(accent);
+        draw_rect(px1 + pad_px, title_y + 2, px1 + pad_px + 4, title_y + title_h - 2);
+        set_color(title_col);
+        draw_text(title_x, title_y, "History", title_scale);
+    }
+    set_color(sep_col);
+    draw_rect(px1 + pad_px, (p.y1 + 56.0) as i32, px2 - pad_px, (p.y1 + 58.0) as i32);
 
-    // Close button: must match in_hist_close() rect exactly
-    //   cx = p.x2 - CLOSE_SIZE - 10, cy = p.y1 + 10, size CLOSE_SIZE
-    let cs = CLOSE_SIZE;
-    let cx = p.x2 - cs - 10.0;
-    let cy = p.y1 + 10.0;
-    let cx1 = cx as i32;
-    let cy1 = cy as i32;
-    let cx2 = (cx + cs) as i32;
-    let cy2 = (cy + cs) as i32;
-    let crad = calc_clamp_i(((cx2 - cx1) * 28) / 100, 8, 14);
-    calc_rounded_card(cx1, cy1, cx2, cy2, crad, 0xB82E3BFF, 0xFF8A94FF, 2);
-    let cr = Rect { x1: cx, y1: cy, x2: cx + cs, y2: cy + cs };
-    var xbuf: u8[>..] = [];
-    xbuf.push('X');
-    set_color(0xFFFFFFFF);
-    text_centered_in(cr, copy(xbuf), SCALE_HIST);
+    // CLR button (must match in_hist_clear rect) and close X.
+    let clr_fill:   u32 = if is_light { 0xDC2626FF } else { 0x8F3B47FF };
+    let clr_border: u32 = if is_light { 0xB91C1CFF } else { 0xD96B78FF };
+    let clr_text:   u32 = if is_light { 0xFFFFFFFF } else { 0xFFE4E8FF };
+    draw_flat_button(clr_r, "CLR", clr_fill, clr_border, clr_text);
+    draw_overlay_close(lay, theme);
 
-    let start_y = p.y1 + 60.0;
-    let max_vis = ((p.y2 - p.y1 - 80.0) / HIST_ROW_H) as i32;
+    // Footer controls (must match in_hist_up / in_hist_down rects).
+    let vis = calc_hist_visible_rows(lay);
+    var max_scroll = hist.count - vis;
+    if max_scroll < 0 { max_scroll = 0; }
+    var scroll = ui.history_scroll;
+    if scroll < 0 { scroll = 0; }
+    if scroll > max_scroll { scroll = max_scroll; }
+    let up_r = hist_up_rect(lay);
+    let down_r = hist_down_rect(lay);
+    let up_enabled = scroll > 0;
+    let down_enabled = scroll < max_scroll;
+    let btn_fill:   u32 = if is_light { 0x2563EBFF } else { 0x1B4E80FF };
+    let btn_border: u32 = if is_light { 0x1D4ED8FF } else { 0x3B8FD4FF };
+    let btn_text:   u32 = if is_light { 0xFFFFFFFF } else { 0xE0F2FEFF };
+    let dis_fill:   u32 = if is_light { 0xE2E8F0FF } else { 0x1A2433FF };
+    let dis_border: u32 = if is_light { 0xCBD5E1FF } else { 0x2B3A4DFF };
+    let dis_text:   u32 = if is_light { 0x94A3B8FF } else { 0x5B6C80FF };
+    if up_enabled { draw_flat_button(up_r, "NEWER", btn_fill, btn_border, btn_text); }
+    else { draw_flat_button(up_r, "NEWER", dis_fill, dis_border, dis_text); }
+    if down_enabled { draw_flat_button(down_r, "OLDER", btn_fill, btn_border, btn_text); }
+    else { draw_flat_button(down_r, "OLDER", dis_fill, dis_border, dis_text); }
+
+    // Position indicator e.g. "1-4 / 10".
+    let ind_left = (up_r.x2 as i32) + 8;
+    let ind_right = (down_r.x1 as i32) - 8;
+    let ind_avail = ind_right - ind_left;
+    if ind_avail > 20 {
+        var ind: u8[>..] = [];
+        if hist.count <= 0 {
+            for ch in "0 / 0" { ind.push(ch); }
+        } else {
+            var shown: i32 = vis;
+            if shown > hist.count - scroll { shown = hist.count - scroll; }
+            if shown < 0 { shown = 0; }
+            hist_append_int(ind, scroll + 1);
+            ind.push('-');
+            hist_append_int(ind, scroll + shown);
+            ind.push(' ');
+            ind.push('/');
+            ind.push(' ');
+            hist_append_int(ind, hist.count);
+        }
+        var ind_scale = SCALE_HIST;
+        while ind_scale > 1 && text_width(copy(ind), ind_scale) > ind_avail {
+            ind_scale -= 1;
+        }
+        if text_width(copy(ind), ind_scale) <= ind_avail {
+            let itw = text_width(copy(ind), ind_scale);
+            let ix = (ind_left + ind_right) / 2 - itw / 2;
+            let iy = ((up_r.y1 + up_r.y2) * 0.5) as i32 - (ind_scale * 8) / 2;
+            set_color(muted);
+            draw_text(ix, iy, copy(ind), ind_scale);
+        }
+    }
+
+    let area_y1 = (p.y1 + HIST_HEADER_H) as i32;
+    let area_y2 = (p.y2 - HIST_FOOTER_H) as i32;
     if hist.count == 0 {
         var msg: u8[>..] = [];
-        for ch in "No history yet" {
-            msg.push(ch);
-        }
+        for ch in "No history yet" { msg.push(ch); }
         let mtw = text_width(copy(msg), SCALE_HIST);
         let glyph_h = SCALE_HIST * 8;
-        let area_y1 = start_y as i32;
-        let area_y2 = py2 - pad_px;
         let mid_y = (area_y1 + area_y2) / 2;
         let pill_w = mtw + 72;
         let pill_h = glyph_h + 32;
         let pill_x1 = (px1 + px2) / 2 - pill_w / 2;
         let pill_y1 = mid_y - pill_h / 2;
-        calc_rounded_card(pill_x1, pill_y1, pill_x1 + pill_w, pill_y1 + pill_h, 18, 0x172233FF, 0x26384DFF, 2);
-        set_color(0x8FA3B8FF);
+        let pill_fill:   u32 = if is_light { 0xE8EEF7FF } else { 0x172233FF };
+        let pill_border: u32 = if is_light { 0xC3D2E6FF } else { 0x26384DFF };
+        calc_rounded_card(pill_x1, pill_y1, pill_x1 + pill_w, pill_y1 + pill_h, 18, pill_fill, pill_border, 2);
+        set_color(muted);
         draw_text((px1 + px2) / 2 - mtw / 2, mid_y - glyph_h / 2, copy(msg), SCALE_HIST);
         return;
     }
-    let row_x1 = px1 + 14;
-    let row_x2 = px2 - 14;
-    let dot_x = row_x1 + 8;
-    let text_x = row_x1 + 22;
-    let avail_row_w = (px2 - pad_px) - text_x;
-    var shown = 0;
-    // Start at the NEWEST entry: ring writes at (head+count)%32, so newest
-    // is head+count-1. Starting at head showed oldest-first and, after the
-    // first entry, could read never-written slots.
-    var idx = (hist.head + hist.count - 1) % 32;
-    while shown < max_vis && shown < hist.count {
-        let e = hist.entries[idx];
-        let y = start_y + (shown as f32) * HIST_ROW_H;
-        let ry1 = y as i32;
-        let ry2 = (y + HIST_ROW_H) as i32;
+
+    if vis <= 0 { return; }
+    var shown: i32 = 0;
+    while shown < vis && scroll + shown < hist.count {
+        let n = scroll + shown;
+        var idx = (hist.head + hist.count - 1 - n) % 32;
+        if idx < 0 { idx += 32; }
+        let e = &hist.entries[idx];
+        let rr = hist_row_rect(lay, shown);
+        let ry1 = rr.y1 as i32;
+        let ry2 = rr.y2 as i32;
+        let row_x1 = rr.x1 as i32;
+        let row_x2 = rr.x2 as i32;
+        let dr = hist_row_delete_rect(lay, shown);
+        let dot_x = row_x1 + 8;
+        let text_x = row_x1 + 22;
+        let avail_row_w = (dr.x1 as i32) - 8 - text_x;
+
         if !e.ok {
-            set_color(0x7A1F2D66);
+            set_color(if is_light { 0xFEE2E2CC } else { 0x7A1F2D66 });
             draw_rect(row_x1, ry1 + 1, row_x2, ry2 - 1);
-            set_color(0xFF6B6BFF);
+            set_color(if is_light { 0xDC2626FF } else { 0xFF6B6BFF });
             draw_rect(dot_x, ry1 + 14, dot_x + 6, ry1 + 20);
-            set_color(0xFF9AA2FF);
+            set_color(if is_light { 0xB91C1CFF } else { 0xFF9AA2FF });
             draw_text(text_x, ry1 + 5, "Error", SCALE_HIST);
         } else {
             if shown % 2 == 0 {
-                set_color(0xFFFFFF0A);
+                set_color(if is_light { 0x0F172A0A } else { 0xFFFFFF0A });
                 draw_rect(row_x1, ry1 + 1, row_x2, ry2 - 1);
             }
-            set_color(0x5EA7C7FF);
+            set_color(if is_light { 0x2563EBFF } else { 0x5EA7C7FF });
             draw_rect(dot_x, ry1 + 14, dot_x + 6, ry1 + 20);
             var text_slice: u8[>..] = e.text[..];
             var row_scale = SCALE_HIST;
-            if text_width(copy(text_slice), SCALE_HIST) > avail_row_w {
-                row_scale = 2;
+            while row_scale > 1 && text_width(copy(text_slice), row_scale) > avail_row_w {
+                row_scale -= 1;
+            }
+            if text_width(copy(text_slice), row_scale) > avail_row_w {
+                var tb:   u8[130] = [0; 130];
+                var kept: i32     = 0;
+                var si:   i32     = 0;
+                while si < 128 && text_slice[si] != 0 && kept < 129 {
+                    tb[kept] = text_slice[si];
+                    kept += 1;
+                    tb[kept] = 0;
+                    var probe: u8[>..] = tb[..];
+                    if text_width(copy(probe), row_scale) > avail_row_w {
+                        kept -= 1;
+                        tb[kept] = 0;
+                        break;
+                    }
+                    si += 1;
+                }
+                tb[kept] = 0;
+                var cut_slice: u8[>..] = tb[..];
+                text_slice = copy(cut_slice);
             }
             let row_h = row_scale * 8;
-            set_color(0xE6EDF7FF);
+            set_color(if is_light { 0x0F172AFF } else { 0xE6EDF7FF });
             draw_text(text_x, ry1 + ((HIST_ROW_H as i32) - row_h) / 2, copy(text_slice), row_scale);
         }
+        let del_fill:   u32 = if is_light { 0xFEE2E2FF } else { 0x4A1B27CC };
+        let del_border: u32 = if is_light { 0xEF4444FF } else { 0xD96B78FF };
+        let del_text:   u32 = if is_light { 0xB91C1CFF } else { 0xFFB4BEFF };
+        draw_flat_button(dr, "x", del_fill, del_border, del_text);
         shown += 1;
-        if idx == 0 { idx = 31; } else { idx -= 1; }
     }
+}
+
+fn draw_settings(lay: const Layout&, settings: const Settings&) {
+    let theme = settings.theme;
+    let is_light = theme == 1;
+    let w = lay.width;
+    let h = lay.height;
+    set_color(if is_light { 0x0F172A99 } else { 0x030710CC });
+    draw_rect(0, 0, w, h);
+
+    let p = &lay.hist_panel;
+    let px1 = p.x1 as i32;
+    let py1 = p.y1 as i32;
+    let px2 = p.x2 as i32;
+    let py2 = p.y2 as i32;
+    let pw = px2 - px1;
+    let ph = py2 - py1;
+    if pw <= 8 || ph <= 8 { return; }
+    let min_p = if pw < ph { pw } else { ph };
+    let rad = calc_clamp_i((min_p * 5) / 100, 18, 32);
+    let sh_off = calc_clamp_i(ph / 80, 5, 12);
+    let panel_fill:   u32 = if is_light { 0xF8FAFCFF } else { 0x111A28FF };
+    let panel_border: u32 = if is_light { 0xC3D2E6FF } else { 0x334860FF };
+    let title_col:    u32 = if is_light { 0x0F172AFF } else { 0xF8FAFCFF };
+    let sep_col:      u32 = if is_light { 0xD7E0ECFF } else { 0x2B3D54FF };
+    let accent:       u32 = if is_light { LIGHT_ACCENT } else { CALC_ACCENT };
+    let shadow:       u32 = if is_light { 0x0F172A33 } else { 0x00000066 };
+    calc_rounded_rect(px1, py1 + sh_off, px2, py2 + sh_off, rad, shadow);
+    calc_rounded_card(px1, py1, px2, py2, rad, panel_fill, panel_border, 3);
+
+    let pad_px = PAD as i32;
+    let close_r = hist_close_rect(lay);
+    let title_x = px1 + pad_px + 12;
+    let title_avail = (close_r.x1 as i32) - 8 - title_x;
+    var title_scale = SCALE_HIST;
+    while title_scale > 1 && text_width("Settings", title_scale) > title_avail {
+        title_scale -= 1;
+    }
+    let title_h = title_scale * 8;
+    let title_y = py1 + pad_px;
+    if text_width("Settings", title_scale) <= title_avail {
+        set_color(accent);
+        draw_rect(px1 + pad_px, title_y + 2, px1 + pad_px + 4, title_y + title_h - 2);
+        set_color(title_col);
+        draw_text(title_x, title_y, "Settings", title_scale);
+    }
+    set_color(sep_col);
+    draw_rect(px1 + pad_px, (p.y1 + 56.0) as i32, px2 - pad_px, (p.y1 + 58.0) as i32);
+
+    var k: i32 = 0;
+    while k < 3 {
+        let r = settings_btn_rect(lay, k);
+        var fill:     u32 = 0x1B2A3DFF;
+        var border:   u32 = 0x3B5677FF;
+        var text_col: u32 = 0xE6EDF7FF;
+        if is_light {
+            fill = 0xFFFFFFFF;
+            border = 0xCBD5E1FF;
+            text_col = 0x0F172AFF;
+        }
+        if k == 0 {
+            if settings.sound {
+                fill = if is_light { 0x059669FF } else { 0x0F5C46FF };
+                border = if is_light { 0x047857FF } else { 0x34D399FF };
+                text_col = 0xFFFFFFFF;
+            } else {
+                fill = if is_light { 0xE2E8F0FF } else { 0x2A3442FF };
+                border = if is_light { 0xCBD5E1FF } else { 0x4B5A6EFF };
+                text_col = if is_light { 0x475569FF } else { 0x9FB0C4FF };
+            }
+            if settings.sound { draw_flat_button(r, "Sound: ON", fill, border, text_col); }
+            else { draw_flat_button(r, "Sound: OFF", fill, border, text_col); }
+        } else if k == 1 {
+            if settings.haptics {
+                fill = if is_light { 0x7C3AEDFF } else { 0x4C2A78FF };
+                border = if is_light { 0x6D28D9FF } else { 0x9B6AD6FF };
+                text_col = 0xFFFFFFFF;
+            } else {
+                fill = if is_light { 0xE2E8F0FF } else { 0x2A3442FF };
+                border = if is_light { 0xCBD5E1FF } else { 0x4B5A6EFF };
+                text_col = if is_light { 0x475569FF } else { 0x9FB0C4FF };
+            }
+            if settings.haptics { draw_flat_button(r, "Haptics: ON", fill, border, text_col); }
+            else { draw_flat_button(r, "Haptics: OFF", fill, border, text_col); }
+        } else {
+            if theme == 1 {
+                fill = 0xF59E0BFF;
+                border = 0xD97706FF;
+                text_col = 0x1B1205FF;
+                draw_flat_button(r, "Theme: LIGHT", fill, border, text_col);
+            } else {
+                fill = 0x2563EBFF;
+                border = 0x3B8FD4FF;
+                text_col = 0xFFFFFFFF;
+                draw_flat_button(r, "Theme: DARK", fill, border, text_col);
+            }
+        }
+        k += 1;
+    }
+    // Drawn last so the close control owns its pixels even on tiny screens.
+    draw_overlay_close(lay, theme);
 }
 
 fn draw_crash(lay: const Layout&) {
@@ -551,9 +902,9 @@ fn sudoku_draw_header(sl: const SudokuLayout&, sudoku: const SudokuGame&) {
 
     // Difficulty badge pill, color-coded by difficulty.
     let diff_lbl = sudoku_difficulty_label(sudoku.difficulty);
-    var diff_fill: u32 = 0x0F3328FF;
+    var diff_fill:   u32 = 0x0F3328FF;
     var diff_border: u32 = 0x34D399FF;
-    var diff_text: u32 = 0xA7F3D0FF;
+    var diff_text:   u32 = 0xA7F3D0FF;
     if sudoku.difficulty == SudokuDifficulty.Easy {
         diff_fill = 0x0F3328FF;
         diff_border = 0x34D399FF;
@@ -650,8 +1001,8 @@ fn sudoku_draw_board(sl: const SudokuLayout&, sudoku: const SudokuGame&) {
     let has_cursor = sudoku.cursor >= 0 && sudoku.cursor < 81;
     var cur_row: i32 = -1;
     var cur_col: i32 = -1;
-    var cur_br: i32 = -1;
-    var cur_bc: i32 = -1;
+    var cur_br:  i32 = -1;
+    var cur_bc:  i32 = -1;
     if has_cursor {
         cur_row = sudoku.cursor / 9;
         cur_col = sudoku.cursor % 9;
@@ -831,8 +1182,8 @@ fn sudoku_draw_keypad(sl: const SudokuLayout&, highlight: i32, active_num: i32) 
                 let rad = calc_clamp_i((min_btn * 17) / 100, 10, 34);
                 let t = calc_clamp_i(rad / 8, 2, 4);
                 let pressed = highlight == lid;
-                var fill: u32 = 0x1E293BFF;
-                var border: u32 = 0x3A4B62FF;
+                var fill:     u32 = 0x1E293BFF;
+                var border:   u32 = 0x3A4B62FF;
                 var text_col: u32 = 0xF1F5F9FF;
                 if lid == 12 {
                     // CLR: muted red.
@@ -1087,9 +1438,9 @@ fn draw_difficulty_dialog(w: i32, h: i32, sl: const SudokuLayout&, sudoku: const
                 let min_btn = if bw < bh { bw } else { bh };
                 let brad = calc_clamp_i((min_btn * 20) / 100, 10, 26);
                 let bt = calc_clamp_i(brad / 8, 2, 3);
-                var bfill: u32 = 0x123D2EFF;
+                var bfill:   u32 = 0x123D2EFF;
                 var bborder: u32 = 0x34D399FF;
-                var btext: u32 = 0xD1FAE5FF;
+                var btext:   u32 = 0xD1FAE5FF;
                 if k == 0 {
                     bfill = 0x123D2EFF;
                     bborder = 0x34D399FF;

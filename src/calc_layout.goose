@@ -5,17 +5,20 @@ struct Rect {
 }
 
 struct Layout {
-    buttons: Rect[20],
+    buttons:    Rect[42],
     hist_panel: Rect,
-    width: i32,
-    height: i32,
+    display:    Rect,
+    width:      i32,
+    height:     i32,
 }
 
 struct UIState {
-    layout: Layout,
-    history_visible: bool,
-    pressed: i32,   // button index currently flashing (-1 = none)
-    flash: i32,     // frames remaining on highlight
+    layout:           Layout,
+    history_visible:  bool,
+    pressed:          i32, // button index currently flashing (-1 = none)
+    flash:            i32, // frames remaining on highlight
+    history_scroll:   i32, // 0 = newest at top
+    settings_visible: bool,
 }
 
 const DISPLAY_H_FRAC: f32 = 0.20;
@@ -28,83 +31,101 @@ const PAD:            f32 = 20.0;
 const CRASH_BANNER_H: f32 = 80.0;
 
 // Calculator visual layout tuning (all derived from screen size in compute()).
-const DISPLAY_TOP_FRAC:     f32 = 0.020;
-const DISPLAY_BOTTOM_FRAC:  f32 = 0.012;
-const GRID_TOP_GAP_FRAC:    f32 = 0.010;
-const GRID_MARGIN_X_FRAC:   f32 = 0.032;
-const GRID_MARGIN_X_MIN:    f32 = 12.0;
-const GRID_MARGIN_X_MAX:    f32 = 72.0;
-const GRID_GAP_FRAC:        f32 = 0.016;
-const GRID_GAP_MIN:         f32 = 8.0;
-const GRID_GAP_MAX:         f32 = 30.0;
-const GRID_BOTTOM_FRAC:     f32 = 0.028;
-const GRID_BOTTOM_MIN:      f32 = 12.0;
-const GRID_BOTTOM_MAX:      f32 = 36.0;
+const DISPLAY_TOP_FRAC:    f32 = 0.020;
+const DISPLAY_BOTTOM_FRAC: f32 = 0.012;
+const GRID_TOP_GAP_FRAC:   f32 = 0.010;
+const GRID_MARGIN_X_FRAC:  f32 = 0.032;
+const GRID_MARGIN_X_MIN:   f32 = 12.0;
+const GRID_MARGIN_X_MAX:   f32 = 72.0;
+const GRID_GAP_FRAC:       f32 = 0.016;
+const GRID_GAP_MIN:        f32 = 8.0;
+const GRID_GAP_MAX:        f32 = 30.0;
+const GRID_BOTTOM_FRAC:    f32 = 0.028;
+const GRID_BOTTOM_MIN:     f32 = 12.0;
+const GRID_BOTTOM_MAX:     f32 = 36.0;
 
-const BTN_COLS:   i32 = 4;
-const BTN_ROWS:   i32 = 5;
-const BTN_COUNT:  i32 = 20;
-const BTN_ACTIVE: i32 = 18;   // indices 0..17 are real keys; 18..19 are empty
+const BTN_COLS:   i32 = 6;
+const BTN_ROWS:   i32 = 7;
+const BTN_COUNT:  i32 = 42;
+const BTN_ACTIVE: i32 = 41;   // indices 0..40 are real keys; slot 41 maps to empty
 
-const SCALE_DISPLAY:     i32 = 12;  // max auto-shrink scale for display result
-const SCALE_BUTTON:      i32 = 6;   // Sudoku button font scale (unchanged)
-const SCALE_BUTTON_MAX:  i32 = 10;  // calculator keys auto-size up to this
-const SCALE_HIST:        i32 = 3;
-const SCALE_CRASH:       i32 = 2;
+// History / Settings overlay geometry shared by drawing and hit-testing.
+const HIST_HEADER_H:      f32 = 60.0;
+const HIST_FOOTER_H:      f32 = 52.0;
+const HIST_DEL_W:         f32 = 32.0;
+const HIST_CTRL_H:        f32 = 34.0;
+const SETTINGS_MAX_BTN_W: f32 = 520.0;
+
+// Calculator slot ordering (6 cols x 7 rows, row-major slots -> button id).
+const BTN_SLOTS: i32[42] = [
+    0, 1, 2, 3, 18, 19,
+    4, 5, 6, 7, 20, 21,
+    8, 9, 10, 11, 22, 23,
+    12, 13, 14, 15, 24, 25,
+    16, 17, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39, 40, -1,
+];
+
+const SCALE_DISPLAY:    i32 = 12;   // max auto-shrink scale for display result
+const SCALE_BUTTON:     i32 = 6;    // Sudoku button font scale (unchanged)
+const SCALE_BUTTON_MAX: i32 = 10;   // calculator keys auto-size up to this
+const SCALE_HIST:       i32 = 3;
+const SCALE_CRASH:      i32 = 2;
 
 // === Sudoku game ===
 
-const SUDOKU_SIZE: i32 = 9;
+const SUDOKU_SIZE:  i32 = 9;
 const SUDOKU_CELLS: i32 = 81;   // 9 * 9
 
 // Difficulty levels: number of pre-filled cells
-const SUDOKU_EASY_FILLED: i32 = 40;
+const SUDOKU_EASY_FILLED:   i32 = 40;
 const SUDOKU_MEDIUM_FILLED: i32 = 32;
-const SUDOKU_HARD_FILLED: i32 = 26;
+const SUDOKU_HARD_FILLED:   i32 = 26;
 
 enum SudokuDifficulty { Easy, Medium, Hard }
 
 // Sudoku game state
 struct SudokuGame {
-    values: i32[81],         // 0-9, 0 = empty
-    fixed: u8[81],           // 0 or 1 — 1 means part of the original puzzle
-    solution: i32[81],       // the correct solution for each cell
-    wrong: u8[81],           // 0 or 1 — 1 means user placed a wrong number
-    cursor: i32,             // 0-80, currently selected cell
-    solved: bool,            // true when puzzle is completed correctly
-    highlight_num: i32,      // 1-9 to highlight matching cells, -1 = none
-    difficulty: SudokuDifficulty,
-    mistakes: i32,           // count of wrong moves
-    showing_difficulty: bool,// true when difficulty dialog is shown
-    game_over: bool,         // true when mistakes >= 3 and waiting for difficulty pick
-    mistake_msg_timer: i32,  // frames remaining for "you made a mistake" dialog (60 = ~1s)
+    values:             i32[81], // 0-9, 0 = empty
+    fixed:              u8[81],  // 0 or 1 — 1 means part of the original puzzle
+    solution:           i32[81], // the correct solution for each cell
+    wrong:              u8[81],  // 0 or 1 — 1 means user placed a wrong number
+    cursor:             i32,     // 0-80, currently selected cell
+    solved:             bool,    // true when puzzle is completed correctly
+    highlight_num:      i32,     // 1-9 to highlight matching cells, -1 = none
+    difficulty:         SudokuDifficulty,
+    mistakes:           i32,  // count of wrong moves
+    showing_difficulty: bool, // true when difficulty dialog is shown
+    game_over:          bool, // true when mistakes >= 3 and waiting for difficulty pick
+    mistake_msg_timer:  i32,  // frames remaining for "you made a mistake" dialog (60 = ~1s)
 }
 
 // Shared responsive Sudoku layout (consumed by both drawing and hit-testing).
 struct SudokuLayout {
-    board: Rect,             // exact square 9x9 board area
-    buttons: Rect[12],       // keypad buttons in visual reading order (4 cols x 3 rows)
-    header: Rect,            // header area for title / difficulty / mistake pips
-    dialog: Rect,            // difficulty/game-over modal panel
-    diff_buttons: Rect[3],   // Easy, Medium, Hard buttons inside dialog (indices 0,1,2)
+    board:         Rect,     // exact square 9x9 board area
+    buttons:       Rect[12], // keypad buttons in visual reading order (4 cols x 3 rows)
+    header:        Rect,     // header area for title / difficulty / mistake pips
+    dialog:        Rect,     // difficulty/game-over modal panel
+    diff_buttons:  Rect[3],  // Easy, Medium, Hard buttons inside dialog (indices 0,1,2)
     mistake_panel: Rect,     // mistake toast panel, centered
-    is_landscape: bool,
+    is_landscape:  bool,
 }
 
 fn new_sudoku() -> SudokuGame {
     return SudokuGame {
-        values: [0; 81],
-        fixed: [0; 81],
-        solution: [0; 81],
-        wrong: [0; 81],
-        cursor: 0,
-        solved: false,
-        highlight_num: -1,
-        difficulty: SudokuDifficulty.Easy,
-        mistakes: 0,
+        values:             [0; 81],
+        fixed:              [0; 81],
+        solution:           [0; 81],
+        wrong:              [0; 81],
+        cursor:             0,
+        solved:             false,
+        highlight_num:      -1,
+        difficulty:         SudokuDifficulty.Easy,
+        mistakes:           0,
         showing_difficulty: true,   // show difficulty on first launch
-        game_over: false,
-        mistake_msg_timer: 0,
+        game_over:          false,
+        mistake_msg_timer:  0,
     };
 }
 
@@ -114,14 +135,27 @@ fn empty_rect() -> Rect {
 
 fn empty_layout() -> Layout {
     return Layout {
-        buttons: [empty_rect(); 20],
+        buttons:    [empty_rect(); 42],
         hist_panel: empty_rect(),
-        width: 0, height: 0,
+        display:    empty_rect(),
+        width:      0, height: 0,
     };
 }
 
 fn new_ui() -> UIState {
-    return UIState { layout: empty_layout(), history_visible: false, pressed: -1, flash: 0 };
+    return UIState {
+        layout:           empty_layout(),
+        history_visible:  false,
+        pressed:          -1,
+        flash:            0,
+        history_scroll:   0,
+        settings_visible: false,
+    };
+}
+
+fn slot_button_id(slot: i32) -> i32 {
+    if slot < 0 || slot >= 42 { return -1; }
+    return BTN_SLOTS[slot];
 }
 
 fn calc_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
@@ -152,37 +186,210 @@ fn compute(w: i32, h: i32) -> Layout {
     var lay = empty_layout();
     lay.width = w;
     lay.height = h;
-    let wf = w as f32;
-    let hf = h as f32;
-    let display_h = hf * DISPLAY_H_FRAC;
+    let wf_raw = w as f32;
+    let hf_raw = h as f32;
+    let wf = if wf_raw < 1.0 { 1.0 } else { wf_raw };
+    let hf = if hf_raw < 1.0 { 1.0 } else { hf_raw };
+    let is_land = wf > hf;
     let short_s = if wf < hf { wf } else { hf };
-    let mx = calc_margin_x(wf);
-    let gap = calc_clamp_f32(short_s * GRID_GAP_FRAC, GRID_GAP_MIN, GRID_GAP_MAX);
-    let grid_x1 = mx;
-    let grid_x2 = wf - mx;
-    let grid_y1 = display_h + hf * GRID_TOP_GAP_FRAC;
-    let grid_y2 = hf - calc_clamp_f32(short_s * GRID_BOTTOM_FRAC, GRID_BOTTOM_MIN, GRID_BOTTOM_MAX);
-    let grid_w = grid_x2 - grid_x1;
-    let grid_h = grid_y2 - grid_y1;
-    let cell_w = (grid_w - gap * ((BTN_COLS - 1) as f32)) / (BTN_COLS as f32);
-    let cell_h = (grid_h - gap * ((BTN_ROWS - 1) as f32)) / (BTN_ROWS as f32);
-    for row in 0..5 {
-        for col in 0..4 {
-            let i = (row * 4 + col) as i32;
-            if i < BTN_ACTIVE {
-                let x1 = grid_x1 + (col as f32) * (cell_w + gap);
-                let y1 = grid_y1 + (row as f32) * (cell_h + gap);
-                lay.buttons[i] = Rect { x1: x1, y1: y1, x2: x1 + cell_w, y2: y1 + cell_h };
-            }
-        }
+
+    var grid_x1: f32 = 0.0;
+    var grid_x2: f32 = wf;
+    var grid_y1: f32 = 0.0;
+    var grid_y2: f32 = hf;
+    var cell_w:  f32 = 1.0;
+    var cell_h:  f32 = 1.0;
+    var gap_x:   f32 = 1.0;
+    var gap_y:   f32 = 1.0;
+
+    if is_land {
+        // Landscape: display card on the left (~34% width), keypad on the right.
+        var mx = calc_clamp_f32(wf * 0.025, 12.0, 48.0);
+        if mx > wf * 0.20 { mx = wf * 0.10; }
+        var my = calc_clamp_f32(hf * 0.03, 8.0, 32.0);
+        if my > hf * 0.20 { my = hf * 0.08; }
+        let usable_w = wf - mx * 2.0;
+        let usable_h = hf - my * 2.0;
+        let base_gap = calc_clamp_f32(short_s * 0.014, 6.0, 22.0);
+        let side_gap = if base_gap < usable_w * 0.06 { base_gap } else { usable_w * 0.06 };
+        let disp_w = (usable_w - side_gap) * 0.36;
+        let disp_x2 = mx + disp_w;
+        lay.display = Rect {
+            x1: mx, y1: my, x2: disp_x2, y2: hf - my,
+        };
+        grid_x1 = disp_x2 + side_gap;
+        grid_x2 = wf - mx;
+        grid_y1 = my;
+        grid_y2 = hf - my;
+        let grid_w = grid_x2 - grid_x1;
+        let grid_h = grid_y2 - grid_y1;
+        gap_x = calc_clamp_f32(short_s * GRID_GAP_FRAC, 6.0, 20.0);
+        gap_y = gap_x;
+        if gap_x > grid_w * 0.08 { gap_x = grid_w * 0.08; }
+        if gap_y > grid_h * 0.08 { gap_y = grid_h * 0.08; }
+        cell_w = (grid_w - gap_x * ((BTN_COLS - 1) as f32)) / (BTN_COLS as f32);
+        cell_h = (grid_h - gap_y * ((BTN_ROWS - 1) as f32)) / (BTN_ROWS as f32);
+    } else {
+        // Portrait / square: display card on top, keypad below.
+        lay.display = calc_display_card(w, h);
+        var mx = calc_margin_x(wf);
+        if mx > wf * 0.25 { mx = wf * 0.10; }
+        grid_x1 = mx;
+        grid_x2 = wf - mx;
+        let display_h = hf * DISPLAY_H_FRAC;
+        grid_y1 = display_h + hf * GRID_TOP_GAP_FRAC;
+        var gy2 = hf - calc_clamp_f32(short_s * GRID_BOTTOM_FRAC, GRID_BOTTOM_MIN, GRID_BOTTOM_MAX);
+        if gy2 <= grid_y1 { gy2 = grid_y1 + hf * 0.05; }
+        grid_y2 = gy2;
+        let grid_w = grid_x2 - grid_x1;
+        let grid_h = grid_y2 - grid_y1;
+        gap_x = calc_clamp_f32(short_s * GRID_GAP_FRAC, GRID_GAP_MIN, GRID_GAP_MAX);
+        gap_y = gap_x;
+        if gap_x > grid_w * 0.08 { gap_x = grid_w * 0.08; }
+        if gap_y > grid_h * 0.08 { gap_y = grid_h * 0.08; }
+        cell_w = (grid_w - gap_x * ((BTN_COLS - 1) as f32)) / (BTN_COLS as f32);
+        cell_h = (grid_h - gap_y * ((BTN_ROWS - 1) as f32)) / (BTN_ROWS as f32);
     }
-    let pw = wf * PANEL_W_FRAC;
+    if cell_w < 1.0 { cell_w = 1.0; }
+    if cell_h < 1.0 { cell_h = 1.0; }
+    if gap_x < 0.0 { gap_x = 0.0; }
+    if gap_y < 0.0 { gap_y = 0.0; }
+
+    var slot: i32 = 0;
+    while slot < BTN_COUNT {
+        let id = slot_button_id(slot);
+        if id >= 0 && id < BTN_ACTIVE {
+            let row = slot / BTN_COLS;
+            let col = slot % BTN_COLS;
+            let x1 = grid_x1 + (col as f32) * (cell_w + gap_x);
+            let y1 = grid_y1 + (row as f32) * (cell_h + gap_y);
+            lay.buttons[id] = Rect { x1: x1, y1: y1, x2: x1 + cell_w, y2: y1 + cell_h };
+        }
+        slot += 1;
+    }
+
+    var pw = wf * PANEL_W_FRAC;
     let ph = hf * PANEL_H_FRAC;
+    if is_land {
+        let cap_w = hf * 1.45;
+        if pw > cap_w { pw = cap_w; }
+    }
+    if pw < 1.0 { pw = 1.0; }
     lay.hist_panel = Rect {
         x1: (wf - pw) * 0.5, y1: (hf - ph) * 0.5,
         x2: (wf + pw) * 0.5, y2: (hf + ph) * 0.5,
     };
     return lay;
+}
+
+// === Shared overlay geometry (draw + hit-test must agree) ===
+
+fn hist_close_rect(lay: const Layout&) -> Rect {
+    let p = lay.hist_panel;
+    return Rect {
+        x1: p.x2 - CLOSE_SIZE - 10.0,
+        y1: p.y1 + 10.0,
+        x2: p.x2 - 10.0,
+        y2: p.y1 + 10.0 + CLOSE_SIZE,
+    };
+}
+
+fn hist_clear_rect(lay: const Layout&) -> Rect {
+    let p = lay.hist_panel;
+    let close = hist_close_rect(lay);
+    let x2 = close.x1 - 8.0;
+    var w = calc_clamp_f32((p.x2 - p.x1) * 0.16, 44.0, 84.0);
+    let avail = x2 - (p.x1 + 8.0);
+    if avail < w {
+        w = if avail > 20.0 { avail } else { 20.0 };
+    }
+    return Rect {
+        x1: x2 - w,
+        y1: p.y1 + 10.0,
+        x2: x2,
+        y2: close.y2,
+    };
+}
+
+fn hist_up_rect(lay: const Layout&) -> Rect {
+    let p = lay.hist_panel;
+    let y1 = p.y2 - HIST_FOOTER_H + (HIST_FOOTER_H - HIST_CTRL_H) * 0.5;
+    var bw = calc_clamp_f32((p.x2 - p.x1) * 0.18, 64.0, 110.0);
+    let avail = (p.x2 - p.x1) - PAD * 2.0;
+    if avail < bw * 2.0 && avail > 2.0 { bw = avail * 0.5; }
+    let x1 = p.x1 + PAD;
+    return Rect { x1: x1, y1: y1, x2: x1 + bw, y2: y1 + HIST_CTRL_H };
+}
+
+fn hist_down_rect(lay: const Layout&) -> Rect {
+    let p = lay.hist_panel;
+    let y1 = p.y2 - HIST_FOOTER_H + (HIST_FOOTER_H - HIST_CTRL_H) * 0.5;
+    var bw = calc_clamp_f32((p.x2 - p.x1) * 0.18, 64.0, 110.0);
+    let avail = (p.x2 - p.x1) - PAD * 2.0;
+    if avail < bw * 2.0 && avail > 2.0 { bw = avail * 0.5; }
+    let x2 = p.x2 - PAD;
+    return Rect { x1: x2 - bw, y1: y1, x2: x2, y2: y1 + HIST_CTRL_H };
+}
+
+fn calc_hist_visible_rows(lay: const Layout&) -> i32 {
+    let p = lay.hist_panel;
+    let area = (p.y2 - p.y1) - HIST_HEADER_H - HIST_FOOTER_H;
+    if area <= 0.0 { return 0; }
+    var n = (area / HIST_ROW_H) as i32;
+    if n < 0 { n = 0; }
+    if n > 32 { n = 32; }
+    return n;
+}
+
+fn hist_row_rect(lay: const Layout&, row: i32) -> Rect {
+    let p = lay.hist_panel;
+    let y1 = p.y1 + HIST_HEADER_H + (row as f32) * HIST_ROW_H;
+    return Rect {
+        x1: p.x1 + 14.0,
+        y1: y1,
+        x2: p.x2 - 14.0,
+        y2: y1 + HIST_ROW_H,
+    };
+}
+
+fn hist_row_delete_rect(lay: const Layout&, row: i32) -> Rect {
+    let rr = hist_row_rect(lay, row);
+    let bh: f32 = 26.0;
+    let cy = (rr.y1 + rr.y2) * 0.5;
+    let x2 = rr.x2 - 8.0;
+    return Rect {
+        x1: x2 - HIST_DEL_W,
+        y1: cy - bh * 0.5,
+        x2: x2,
+        y2: cy + bh * 0.5,
+    };
+}
+
+fn settings_btn_rect(lay: const Layout&, k: i32) -> Rect {
+    let p = lay.hist_panel;
+    let ph = p.y2 - p.y1;
+    let pw = p.x2 - p.x1;
+    let margin = calc_clamp_f32(pw * 0.10, 20.0, 60.0);
+    var top_off = calc_clamp_f32(ph * 0.18, 90.0, 150.0);
+    if top_off > ph * 0.35 { top_off = ph * 0.22; }
+    var bot_off = calc_clamp_f32(ph * 0.10, 36.0, 100.0);
+    if bot_off > ph * 0.18 { bot_off = ph * 0.08; }
+    var top = p.y1 + top_off;
+    var bot = p.y2 - bot_off;
+    if bot <= top + 6.0 {
+        top = p.y1 + ph * 0.15;
+        bot = p.y2 - ph * 0.08;
+        if bot <= top + 3.0 { bot = top + 3.0; }
+    }
+    let gap = calc_clamp_f32(ph * 0.02, 8.0, 22.0);
+    var bh = (bot - top - gap * 2.0) / 3.0;
+    if bh < 1.0 { bh = 1.0; }
+    var inner_w = pw - margin * 2.0;
+    if inner_w < 1.0 { inner_w = 1.0; }
+    let bw = if inner_w < SETTINGS_MAX_BTN_W { inner_w } else { SETTINGS_MAX_BTN_W };
+    let bx1 = (p.x1 + p.x2) * 0.5 - bw * 0.5;
+    let y1 = top + (k as f32) * (bh + gap);
+    return Rect { x1: bx1, y1: y1, x2: bx1 + bw, y2: y1 + bh };
 }
 
 fn button_font_px(scale: i32) -> i32 {
@@ -208,13 +415,13 @@ fn compute_sudoku_layout(w: i32, h: i32) -> SudokuLayout {
     let short_s = sudoku_min_f32(wf, hf);
 
     var sl = SudokuLayout {
-        board: empty_rect(),
-        buttons: [empty_rect(); 12],
-        header: empty_rect(),
-        dialog: empty_rect(),
-        diff_buttons: [empty_rect(); 3],
+        board:         empty_rect(),
+        buttons:       [empty_rect(); 12],
+        header:        empty_rect(),
+        dialog:        empty_rect(),
+        diff_buttons:  [empty_rect(); 3],
         mistake_panel: empty_rect(),
-        is_landscape: is_land,
+        is_landscape:  is_land,
     };
 
     let margin_x = sudoku_min_f32(

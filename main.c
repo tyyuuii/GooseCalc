@@ -25,6 +25,73 @@ volatile int suspended = 0;
 
 extern struct android_app * gapp;
 
+// Defined in the audio section; Goose calls ui_click() only for real button hits.
+void sound_click(void);
+
+// === Shared JNI helpers (attach pattern mirrors fbw_set_orientation) ===
+// Returns an attached JNIEnv or NULL. On success *out_vm/*out_attached are set
+// so the caller can detach with goose_jni_detach().
+static JNIEnv* goose_jni_attach(JavaVM **out_vm, int *out_attached) {
+    *out_vm = NULL;
+    *out_attached = 0;
+    if (!gapp || !gapp->activity || !gapp->activity->vm || !gapp->activity->clazz) return NULL;
+    JavaVM *vm = gapp->activity->vm;
+    JNIEnv *env = NULL;
+    jint res = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+        *out_attached = 1;
+    } else if (res != JNI_OK) {
+        return NULL;
+    }
+    *out_vm = vm;
+    return env;
+}
+
+static void goose_jni_detach(JavaVM *vm, int attached) {
+    if (attached && vm) (*vm)->DetachCurrentThread(vm);
+}
+
+// Clears a pending Java exception. Returns nonzero if one was pending.
+static int goose_jni_clear_exc(JNIEnv *env) {
+    if (!env) return 0;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return 1;
+    }
+    return 0;
+}
+
+// activity.getWindow().getDecorView() as a local ref (caller must delete), or NULL.
+static jobject goose_get_decor_view(JNIEnv *env) {
+    if (!env || !gapp || !gapp->activity || !gapp->activity->clazz) return NULL;
+    jobject activity = gapp->activity->clazz;
+    jobject decor = NULL;
+    jclass act_cls = (*env)->GetObjectClass(env, activity);
+    if (!act_cls) return NULL;
+    jmethodID getWindow = (*env)->GetMethodID(env, act_cls, "getWindow", "()Landroid/view/Window;");
+    goose_jni_clear_exc(env);
+    if (getWindow) {
+        jobject window = (*env)->CallObjectMethod(env, activity, getWindow);
+        if (goose_jni_clear_exc(env)) window = NULL;
+        if (window) {
+            jclass win_cls = (*env)->GetObjectClass(env, window);
+            if (win_cls) {
+                jmethodID getDecorView = (*env)->GetMethodID(env, win_cls, "getDecorView", "()Landroid/view/View;");
+                goose_jni_clear_exc(env);
+                if (getDecorView) {
+                    decor = (*env)->CallObjectMethod(env, window, getDecorView);
+                    if (goose_jni_clear_exc(env)) decor = NULL;
+                }
+                (*env)->DeleteLocalRef(env, win_cls);
+            }
+            (*env)->DeleteLocalRef(env, window);
+        }
+    }
+    (*env)->DeleteLocalRef(env, act_cls);
+    return decor;
+}
+
 // === Crash reporter state (global so Goose can access) ===
 static char g_crash_text[4096];
 static int  g_crash_len = 0;
@@ -635,6 +702,210 @@ __attribute__((visibility("default"))) int fbw_now_ms(void) {
     return (int)(sec * 1000L + nsec / 1000000L);
 }
 
+__attribute__((visibility("default"))) void goose_ui_click(void) {
+    sound_click();
+}
+
+__attribute__((visibility("default"))) void goose_haptic(void) {
+    JavaVM *vm = NULL;
+    int attached = 0;
+    JNIEnv *env = goose_jni_attach(&vm, &attached);
+    if (env) {
+        jobject decor = goose_get_decor_view(env);
+        if (decor) {
+            jclass view_cls = (*env)->GetObjectClass(env, decor);
+            if (view_cls) {
+                jmethodID mid = (*env)->GetMethodID(env, view_cls, "performHapticFeedback", "(I)Z");
+                goose_jni_clear_exc(env);
+                if (mid) {
+                    // HapticFeedbackConstants.KEYBOARD_TAP = 3
+                    (*env)->CallBooleanMethod(env, decor, mid, (jint)3);
+                    goose_jni_clear_exc(env);
+                }
+                (*env)->DeleteLocalRef(env, view_cls);
+            }
+            (*env)->DeleteLocalRef(env, decor);
+        }
+        goose_jni_detach(vm, attached);
+    }
+}
+
+// === Clipboard (JNI, never crashes if unavailable) ===
+static char g_clip_buf[1024];
+
+__attribute__((visibility("default"))) void goose_clipboard_clear(void) {
+    g_clip_buf[0] = 0;
+}
+
+__attribute__((visibility("default"))) void goose_clipboard_append(int c) {
+    size_t n = strlen(g_clip_buf);
+    if (n + 1 < sizeof(g_clip_buf)) {
+        g_clip_buf[n] = (char)(c & 0xFF);
+        g_clip_buf[n + 1] = 0;
+    }
+}
+
+__attribute__((visibility("default"))) int32_t goose_clipboard_commit(void) {
+    int ok = 0;
+    JavaVM *vm = NULL;
+    int attached = 0;
+    JNIEnv *env = goose_jni_attach(&vm, &attached);
+    if (env) {
+        jobject activity = gapp->activity->clazz;
+        jclass act_cls = (*env)->GetObjectClass(env, activity);
+        if (act_cls) {
+            jmethodID getSvc = (*env)->GetMethodID(env, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+            goose_jni_clear_exc(env);
+            if (getSvc) {
+                jstring svc = (*env)->NewStringUTF(env, "clipboard");
+                jobject cm = (svc && !goose_jni_clear_exc(env))
+                    ? (*env)->CallObjectMethod(env, activity, getSvc, svc)
+                    : NULL;
+                if (svc) (*env)->DeleteLocalRef(env, svc);
+                if (goose_jni_clear_exc(env)) cm = NULL;
+                if (cm) {
+                    jclass cm_cls = (*env)->GetObjectClass(env, cm);
+                    jclass clip_cls = (*env)->FindClass(env, "android/content/ClipData");
+                    if (goose_jni_clear_exc(env)) clip_cls = NULL;
+                    if (cm_cls && clip_cls) {
+                        jmethodID newPlain = (*env)->GetStaticMethodID(env, clip_cls, "newPlainText",
+                            "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;");
+                        jmethodID setPrimary = (*env)->GetMethodID(env, cm_cls, "setPrimaryClip",
+                            "(Landroid/content/ClipData;)V");
+                        if (goose_jni_clear_exc(env)) { newPlain = NULL; setPrimary = NULL; }
+                        if (newPlain && setPrimary) {
+                            jstring label = (*env)->NewStringUTF(env, "GooseCalc");
+                            jstring text = (*env)->NewStringUTF(env, g_clip_buf);
+                            if (!goose_jni_clear_exc(env) && label && text) {
+                                jobject clip = (*env)->CallStaticObjectMethod(env, clip_cls, newPlain, label, text);
+                                if (goose_jni_clear_exc(env)) clip = NULL;
+                                if (clip) {
+                                    (*env)->CallVoidMethod(env, cm, setPrimary, clip);
+                                    if (!goose_jni_clear_exc(env)) ok = 1;
+                                    (*env)->DeleteLocalRef(env, clip);
+                                }
+                            } else {
+                                goose_jni_clear_exc(env);
+                            }
+                            if (label) (*env)->DeleteLocalRef(env, label);
+                            if (text) (*env)->DeleteLocalRef(env, text);
+                        }
+                    }
+                    if (clip_cls) (*env)->DeleteLocalRef(env, clip_cls);
+                    if (cm_cls) (*env)->DeleteLocalRef(env, cm_cls);
+                    (*env)->DeleteLocalRef(env, cm);
+                }
+            }
+            (*env)->DeleteLocalRef(env, act_cls);
+        }
+        goose_jni_detach(vm, attached);
+    }
+    return ok;
+}
+
+__attribute__((visibility("default"))) uint64_t goose_clipboard_text(void) {
+    g_clip_buf[0] = 0;
+    JavaVM *vm = NULL;
+    int attached = 0;
+    JNIEnv *env = goose_jni_attach(&vm, &attached);
+    if (env) {
+        jobject activity = gapp->activity->clazz;
+        jclass act_cls = (*env)->GetObjectClass(env, activity);
+        if (act_cls) {
+            jmethodID getSvc = (*env)->GetMethodID(env, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+            goose_jni_clear_exc(env);
+            if (getSvc) {
+                jstring svc = (*env)->NewStringUTF(env, "clipboard");
+                jobject cm = (svc && !goose_jni_clear_exc(env))
+                    ? (*env)->CallObjectMethod(env, activity, getSvc, svc)
+                    : NULL;
+                if (svc) (*env)->DeleteLocalRef(env, svc);
+                if (goose_jni_clear_exc(env)) cm = NULL;
+                if (cm) {
+                    jclass cm_cls = (*env)->GetObjectClass(env, cm);
+                    if (cm_cls) {
+                        jmethodID getPrimary = (*env)->GetMethodID(env, cm_cls, "getPrimaryClip",
+                            "()Landroid/content/ClipData;");
+                        goose_jni_clear_exc(env);
+                        if (getPrimary) {
+                            jobject clip = (*env)->CallObjectMethod(env, cm, getPrimary);
+                            if (goose_jni_clear_exc(env)) clip = NULL;
+                            if (clip) {
+                                jclass clip_cls = (*env)->GetObjectClass(env, clip);
+                                if (clip_cls) {
+                                    jmethodID getCount = (*env)->GetMethodID(env, clip_cls, "getItemCount", "()I");
+                                    jmethodID getItemAt = (*env)->GetMethodID(env, clip_cls, "getItemAt",
+                                        "(I)Landroid/content/ClipData$Item;");
+                                    goose_jni_clear_exc(env);
+                                    if (getCount && getItemAt) {
+                                        jint cnt = (*env)->CallIntMethod(env, clip, getCount);
+                                        if (!goose_jni_clear_exc(env) && cnt > 0) {
+                                            jobject item = (*env)->CallObjectMethod(env, clip, getItemAt, (jint)0);
+                                            if (goose_jni_clear_exc(env)) item = NULL;
+                                            if (item) {
+                                                jclass item_cls = (*env)->GetObjectClass(env, item);
+                                                if (item_cls) {
+                                                    jmethodID getText = (*env)->GetMethodID(env, item_cls, "getText",
+                                                        "()Ljava/lang/CharSequence;");
+                                                    goose_jni_clear_exc(env);
+                                                    if (getText) {
+                                                        jobject cs = (*env)->CallObjectMethod(env, item, getText);
+                                                        if (goose_jni_clear_exc(env)) cs = NULL;
+                                                        if (cs) {
+                                                            jclass obj_cls = (*env)->GetObjectClass(env, cs);
+                                                            if (obj_cls) {
+                                                                jmethodID toStr = (*env)->GetMethodID(env, obj_cls,
+                                                                    "toString", "()Ljava/lang/String;");
+                                                                goose_jni_clear_exc(env);
+                                                                if (toStr) {
+                                                                    jobject js = (*env)->CallObjectMethod(env, cs, toStr);
+                                                                    if (goose_jni_clear_exc(env)) js = NULL;
+                                                                    if (js) {
+                                                                        const char *utf = (*env)->GetStringUTFChars(env, (jstring)js, NULL);
+                                                                        if (utf) {
+                                                                            snprintf(g_clip_buf, sizeof(g_clip_buf), "%s", utf);
+                                                                            (*env)->ReleaseStringUTFChars(env, (jstring)js, utf);
+                                                                        }
+                                                                        goose_jni_clear_exc(env);
+                                                                        (*env)->DeleteLocalRef(env, js);
+                                                                    }
+                                                                }
+                                                                (*env)->DeleteLocalRef(env, obj_cls);
+                                                            }
+                                                            (*env)->DeleteLocalRef(env, cs);
+                                                        }
+                                                    }
+                                                    (*env)->DeleteLocalRef(env, item_cls);
+                                                }
+                                                (*env)->DeleteLocalRef(env, item);
+                                            }
+                                        }
+                                    }
+                                    (*env)->DeleteLocalRef(env, clip_cls);
+                                }
+                                (*env)->DeleteLocalRef(env, clip);
+                            }
+                        }
+                        (*env)->DeleteLocalRef(env, cm_cls);
+                    }
+                    (*env)->DeleteLocalRef(env, cm);
+                }
+            }
+            (*env)->DeleteLocalRef(env, act_cls);
+        }
+        goose_jni_detach(vm, attached);
+    }
+    return (uint64_t)(uintptr_t)g_clip_buf;
+}
+
+__attribute__((visibility("default"))) int32_t goose_local_hhmm(void) {
+    time_t t = time(NULL);
+    struct tm tmv;
+    if (t == (time_t)-1) return 0;
+    if (!localtime_r(&t, &tmv)) return 0;
+    return (int32_t)(tmv.tm_hour * 100 + tmv.tm_min);
+}
+
 // Safely switch Android NativeActivity orientation via JNI:
 // landscape != 0 -> SCREEN_ORIENTATION_SENSOR_LANDSCAPE (6)
 // landscape == 0 -> SCREEN_ORIENTATION_UNSPECIFIED (-1)
@@ -754,6 +1025,63 @@ __attribute__((visibility("default"))) int goose_text_width(int scale) {
     return text_width_bmp(g_text_buf, scale);
 }
 
+// === Accessibility: push the staged g_text_buf to the decor View ===
+__attribute__((visibility("default"))) void goose_a11y_set(void) {
+    JavaVM *vm = NULL;
+    int attached = 0;
+    JNIEnv *env = goose_jni_attach(&vm, &attached);
+    if (env) {
+        jobject decor = goose_get_decor_view(env);
+        if (decor) {
+            jclass view_cls = (*env)->GetObjectClass(env, decor);
+            if (view_cls) {
+                jmethodID mid = (*env)->GetMethodID(env, view_cls, "setContentDescription",
+                    "(Ljava/lang/CharSequence;)V");
+                goose_jni_clear_exc(env);
+                if (mid) {
+                    jstring s = (*env)->NewStringUTF(env, g_text_buf);
+                    if (s && !goose_jni_clear_exc(env)) {
+                        (*env)->CallVoidMethod(env, decor, mid, s);
+                        goose_jni_clear_exc(env);
+                    }
+                    if (s) (*env)->DeleteLocalRef(env, s);
+                }
+                (*env)->DeleteLocalRef(env, view_cls);
+            }
+            (*env)->DeleteLocalRef(env, decor);
+        }
+        goose_jni_detach(vm, attached);
+    }
+}
+
+__attribute__((visibility("default"))) void goose_a11y_announce(void) {
+    JavaVM *vm = NULL;
+    int attached = 0;
+    JNIEnv *env = goose_jni_attach(&vm, &attached);
+    if (env) {
+        jobject decor = goose_get_decor_view(env);
+        if (decor) {
+            jclass view_cls = (*env)->GetObjectClass(env, decor);
+            if (view_cls) {
+                jmethodID mid = (*env)->GetMethodID(env, view_cls, "announceForAccessibility",
+                    "(Ljava/lang/CharSequence;)V");
+                goose_jni_clear_exc(env);
+                if (mid) {
+                    jstring s = (*env)->NewStringUTF(env, g_text_buf);
+                    if (s && !goose_jni_clear_exc(env)) {
+                        (*env)->CallVoidMethod(env, decor, mid, s);
+                        goose_jni_clear_exc(env);
+                    }
+                    if (s) (*env)->DeleteLocalRef(env, s);
+                }
+                (*env)->DeleteLocalRef(env, view_cls);
+            }
+            (*env)->DeleteLocalRef(env, decor);
+        }
+        goose_jni_detach(vm, attached);
+    }
+}
+
 int HandleDestroy() {
     fbw_bgm_stop();
     if (g_goose_started) goose_handle_suspend();
@@ -780,15 +1108,56 @@ void HandleKey( int keycode, int bDown )
         if (!goose_handle_back()) {
             ANativeActivity_finish(gapp->activity);
         }
+        return;
     }
+    // Never forward keycode 4 (back) to Goose; it is handled above.
+    if (!bDown || keycode == 4) return;
+
+    // CNFGEGLDriver offsets printable Unicode chars by 10000 so they do not
+    // collide with named Android keycodes (notably unicode 'C'=67 and
+    // KEYCODE_DEL=67). Normalize named keys to Goose's simple key codes.
+    int k = keycode;
+    if (keycode >= 10000) {
+        k = keycode - 10000;
+    } else {
+        switch (keycode) {
+            case 66:  k = '\n'; break;  // KEYCODE_ENTER
+            case 67:  k = 8;    break;  // KEYCODE_DEL -> backspace
+            case 112: k = 8;    break;  // KEYCODE_FORWARD_DEL -> backspace
+            case 111: k = 27;   break;  // KEYCODE_ESCAPE
+            case 62:  k = ' ';  break;  // KEYCODE_SPACE
+            case 19:  k = 1001; break;  // KEYCODE_DPAD_UP -> history newer
+            case 20:  k = 1002; break;  // KEYCODE_DPAD_DOWN -> history older
+            // Numpad keys often have no Unicode mapping; map them explicitly.
+            case 144: k = '0';  break;
+            case 145: k = '1';  break;
+            case 146: k = '2';  break;
+            case 147: k = '3';  break;
+            case 148: k = '4';  break;
+            case 149: k = '5';  break;
+            case 150: k = '6';  break;
+            case 151: k = '7';  break;
+            case 152: k = '8';  break;
+            case 153: k = '9';  break;
+            case 154: k = '/';  break;
+            case 155: k = '*';  break;
+            case 156: k = '-';  break;
+            case 157: k = '+';  break;
+            case 158: k = '.';  break;
+            case 159: k = ',';  break;
+            case 160: k = '\n'; break;
+            case 161: k = '=';  break;
+            case 81:  k = '+';  break;  // KEYCODE_PLUS
+            default:  k = keycode; break;
+        }
+    }
+    goose_handle_key(k);
 }
 
 void HandleButton( int x, int y, int button, int bDown )
 {
+    // Ignored taps stay silent: Goose calls ui_click() only for real hits.
     if (bDown) {
-        if (!goose_is_fbw()) {
-            sound_click();
-        }
         goose_handle_pointer(x, y, button, 1);
     } else {
         goose_handle_pointer(x, y, button, 0);

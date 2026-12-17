@@ -34,14 +34,14 @@ Then install the new APK.
 1. Tap the GooseCalc icon.
 2. Calculator appears with `0` display.
 3. Tap buttons to calculate.
-4. Tap "HIST" to view history (session-only, newest entries first), "X" to close the history panel.
-5. Tap "C" to clear.
+4. Tap "HIST" to open history (newest first; scroll with `NEWER`/`OLDER`, tap a row to recall, `x` to delete, `CLR` to clear, `X` to close).
+5. Tap "AC" to clear everything or "CE" to clear just the current entry; tap "SET" for sound/haptics/theme options.
 
 ## Hidden Modes
 
 | Code | Mode | Notes |
 |------|------|-------|
-| `6 9 + 4 2 0 / 6 9 =` | Sudoku | Final `=` is consumed by cheat detection and opens the difficulty picker directly; the expression is not evaluated |
+| `6 9 + 4 2 0 / 6 9 =` | Sudoku | Final `=` is consumed by cheat detection and enters Sudoku (resumes an in-progress puzzle or opens the difficulty picker when fresh/solved/game-over); the expression is not evaluated |
 | `1 0 + 1 6 9 = =` | Fractal Block World | First `=` evaluates `10 + 169 = 179`; second `=` launches FBW in landscape |
 
 Cheat codes only work in calculator mode; a mismatched button resets progress. Sudoku exits via the on-screen `EXIT` button or Back (when no dialog is showing). FBW exits via the pause menu "Exit" option or its back-key pause flow; exiting saves and restores calculator orientation.
@@ -66,9 +66,15 @@ Crash logs are written to:
 
 On next launch, the crash viewer shows the previous log; tap anywhere or press Back to dismiss. The log is deleted on clean exit.
 
+Calculator and Sudoku persistence lives next to `crash.log` in the app data directory (`externalDataPath` when available, else `internalDataPath`), written atomically:
+
+- **`history.txt`** — last 32 history entries with exact f64 values
+- **`settings.txt`** — sound, haptics, and theme preferences
+- **`sudoku.txt`** — current Sudoku board, progress, mistakes, and difficulty (`GCSUDOKU1` format)
+
 Fractal Block World save data is stored separately:
 
-- **FBW save:** app-private `files/fbw_save.bin` (`internalDataPath`, external fallback), checksummed and written atomically. Calculator history and Sudoku state are not persisted.
+- **FBW save:** app-private `files/fbw_save.bin` (`internalDataPath`, external fallback), checksummed and written atomically.
 
 ## Usage Examples
 
@@ -77,10 +83,14 @@ Fractal Block World save data is stored separately:
 | 2 + 3 | `2`, `+`, `3`, `=` | `5` |
 | 10 / 0 | `1`, `0`, `/`, `0`, `=` | `Error` |
 | 2 + 3 * 4 | `2`, `+`, `3`, `*`, `4`, `=` | `20` |
+| Repeat equals | `2`, `+`, `3`, `=`, `=` | `5`, then `8` |
+| 200 + 10% | `2`, `0`, `0`, `+`, `1`, `0`, `%`, `=` | `220` |
 | 3.14 + 2 | `3`, `.`, `1`, `4`, `+`, `2`, `=` | `5.14` |
+| Memory | `5`, `M+`, `AC`, `MR` | `5` (memory survives `AC`) |
 | View history | `HIST` | History panel |
 | Close history | Tap `X` (or Back) | Back to calculator |
-| Sudoku | `6 9 + 4 2 0 / 6 9 =` | Difficulty picker → 9×9 board |
+| Open settings | `SET` (or keyboard `S`) | Settings panel |
+| Sudoku | `6 9 + 4 2 0 / 6 9 =` | Resumes puzzle or shows difficulty picker → 9×9 board |
 | Fractal Block World | `1 0 + 1 6 9 = =` | Landscape FBW title/play view |
 
 ## Rotation

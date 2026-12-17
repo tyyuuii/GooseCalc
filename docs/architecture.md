@@ -7,20 +7,21 @@ GooseCalc is a native Android app built from Goose source compiled to C and link
 ```
 /GooseCalc/
 ├── docs/                           # This documentation
-├── src/                            # Goose sources (12 modules)
+├── src/                            # Goose sources (13 modules)
 │   ├── calc_main.goose             # Root module; only file with `export fn`
 │   ├── calc_bridge.goose           # Calculator FFI bridge (imports ffi, os)
-│   ├── calc_layout.goose           # Layout constants, Rect/UIState, Sudoku state/generator
+│   ├── calc_layout.goose           # Layout constants, Rect/Layout/UIState, overlay geometry, Sudoku state/generator
 │   ├── calc_hit.goose              # Pure hit-testing against Layout
 │   ├── calc_dispatch.goose         # Action enum, button tables, apply()
-│   ├── calc_draw.goose             # Calculator, history, crash, Sudoku drawing
-│   ├── calc_state.goose            # CalcState machine + evaluate + Sudoku solver
+│   ├── calc_draw.goose             # Calculator, history, settings, crash, Sudoku drawing
+│   ├── calc_state.goose            # CalcState machine + evaluate + scientific/memory + Sudoku solver
 │   ├── calc_format.goose           # f64 -> string formatting
-│   ├── calc_history.goose          # Ring buffer of 32 history entries
+│   ├── calc_history.goose          # Ring buffer of 32 history entries + exact value persistence
+│   ├── calc_storage.goose          # Settings and Sudoku persistence
 │   ├── fbw_core.goose              # FBW voxel simulation, combat, economy, world streaming
 │   ├── fbw_mobile.goose            # FBW touch controls, HUD/modals, UI editor, save/load, GL sync
 │   └── fbw_bridge.goose            # FBW FFI bridge: GL, time, audio, orientation, save (imports ffi)
-├── main.c                          # NativeActivity glue, event loop, input, SFX/BGM, save IO, C shims
+├── main.c                          # NativeActivity glue, event loop, input/key bridge, SFX/BGM, save IO, JNI shims
 ├── crash.c / crash.h               # Native crash reporter (signal handlers)
 ├── fbw_gl.c / fbw_gl.h             # OpenGL ES 2.0 renderer for FBW (GLSL ES 1.00 shaders)
 ├── fbw_bgm_data.h                  # Embedded BGM track
@@ -40,12 +41,14 @@ GooseCalc is a native Android app built from Goose source compiled to C and link
 ```
 calc_main.goose
 ├──> calc_bridge.goose ──> ffi, os
-├──> calc_state.goose ──> calc_format.goose ──> calc_bridge.goose
-├──> calc_history.goose ──> calc_bridge.goose
+├──> calc_state.goose ──> calc_format.goose ──> (pure)
+│                     └──> math
+├──> calc_history.goose ──> calc_bridge.goose, calc_format.goose, binary, os
+├──> calc_storage.goose ──> calc_layout.goose, calc_bridge.goose, os
 ├──> calc_layout.goose
-├──> calc_hit.goose ──> calc_layout.goose
-├──> calc_dispatch.goose ──> calc_state.goose, calc_history.goose, calc_layout.goose
-├──> calc_draw.goose ──> calc_bridge, calc_layout, calc_state, calc_history, calc_format, calc_dispatch
+├──> calc_hit.goose ──> calc_layout.goose, calc_history.goose
+├──> calc_dispatch.goose ──> calc_state.goose, calc_history.goose, calc_layout.goose, calc_bridge.goose, calc_format.goose
+├──> calc_draw.goose ──> calc_bridge, calc_layout, calc_state, calc_history, calc_format, calc_dispatch, calc_storage
 ├──> fbw_bridge.goose ──> ffi, calc_bridge.goose
 ├──> fbw_core.goose
 └──> fbw_mobile.goose ──> calc_bridge, fbw_bridge, fbw_core
@@ -53,66 +56,91 @@ calc_main.goose
 
 Notes:
 * There is no import cycle in the module graph. However, `calc_state.goose` uses `SimpleRng` defined in `calc_layout.goose`, and `calc_layout.goose` calls solver functions defined in `calc_state.goose`; they resolve because the root imports both. Consequently `goose check src/calc_state.goose` alone fails — always typecheck the root: `goose check src/calc_main.goose`.
-* Both `calc_bridge.goose` and `fbw_bridge.goose` import `ffi`. All other modules are pure Goose.
+* Both `calc_bridge.goose` and `fbw_bridge.goose` import `ffi`. `calc_history.goose` and `calc_storage.goose` use the Goose stdlib `os` file helpers (`read_file`, `write_file_atomic`, `file_exists`) for atomic persistence. All other modules are pure Goose (plus `math`/`binary` stdlib imports).
+* Go format command: `goose format src/calc_*.goose` formats the calculator modules in the standard Goose layout.
 
 ## Module Responsibilities
 
 ### Goose modules
 
 #### `calc_main.goose` (root / orchestrator)
-- Globals: `g_state`, `g_history`, `g_ui`, `g_sudoku`, `g_show_crash`, `g_game_mode` (0 = calculator, 1 = Sudoku, 2 = FBW), cheat progress counters, `g_booted`.
-- Exports the 7 entry points called from C (see [FFI Contract](#ffi-contract)).
-- `ensure_booted()` lazily initializes crash banner visibility, history, and Sudoku state on the first event/draw.
-- Dispatches touch/pointer/back/suspend/draw by mode; performs cheat-code detection in calculator mode only.
-- Sudoku touch handling (difficulty dialog, cell selection, number/CLR/RST/EXIT buttons, mistake handling).
+- Globals: `g_state`, `g_history`, `g_ui`, `g_settings`, `g_sudoku`, `g_show_crash`, `g_game_mode` (0 = calculator, 1 = Sudoku, 2 = FBW), cheat progress counters, `g_booted`.
+- Exports the 8 entry points called from C (see [FFI Contract](#ffi-contract)).
+- `ensure_booted()` lazily initializes crash banner visibility, settings, history, and Sudoku state on the first event/draw. Sudoku load failure falls back to a fresh puzzle with the difficulty picker; loaded games resume in place (mistake timer reset to 0).
+- Dispatches touch/pointer/key/back/suspend/draw by mode; performs cheat-code detection in calculator mode only.
+- Calculator overlays: settings (sound, haptics, theme, close) and history (clear, scroll newer/older, row delete, row recall, close). Settings and history are mutually exclusive via `normalize_overlays()`.
+- `feedback()` plays the click when `settings.sound` is enabled and haptic feedback when `settings.haptics` is enabled; real hits only. `a11y_set`/`a11y_announce` push state/result descriptions.
+- Persistence: `persist_all()` saves history, settings, and Sudoku on `goose_handle_suspend()` and calculator clean exit; Sudoku saves after every board/keypad/difficulty mutation; history/settings save on their own mutations.
+- Sudoku touch/keyboard handling (difficulty dialog, cell selection, number/CLR/RST/EXIT buttons, mistake handling).
+- Keyboard handling in `goose_handle_key(keycode)`: crash dismiss, Sudoku digits/difficulty/clear/Esc, settings hotkeys, history scroll/close, calculator printable keys and controls (`C` clear, `H` history, `S` settings, `^`, `!`, `%`, backspace, Enter).
 
 #### `calc_bridge.goose` (calculator FFI boundary)
-- Imports `ffi` (and currently an unused `os`).
-- Declares `extern fn` accessors implemented in `main.c`: CNFG color/segments, pen/rect/dimension accessors, crash text/len/clear, data path, and the integer-only text staging protocol (`goose_text_clear/append/draw/width`).
-- Safe wrappers: `draw_rect`, `draw_segment`, `set_color`, `draw_text`, `text_width`, `screen_w`, `screen_h`, `data_path`, `crash_text`, `crash_len`, `crash_clear`.
+- Imports `ffi` (and `os`).
+- Declares `extern fn` accessors implemented in `main.c`: CNFG color/segments, pen/rect/dimension accessors, crash text/len/clear, data path; plus integer-only shims added for UI integration:
+  - `goose_draw_rect(x1, y1, x2, y2)`
+  - text staging protocol `goose_text_clear/append/draw/width`
+  - feedback `goose_ui_click`, `goose_haptic`
+  - clipboard staging `goose_clipboard_clear/append/commit/text`
+  - wall clock `goose_local_hhmm`
+  - accessibility staging `goose_a11y_set`, `goose_a11y_announce`
+- Safe wrappers: `draw_rect`, `draw_segment`, `set_color`, `draw_text`, `text_width`, `screen_w`, `screen_h`, `data_path`, `crash_text`, `crash_len`, `crash_clear`, `ui_click`, `haptic`, `clipboard_copy`, `clipboard_paste`, `local_hhmm`, `a11y_set`, `a11y_announce`.
 - Legacy raw float externs (`CNFGTackRectangle`, `CNFGDrawText`) are still declared but unused — do not add new float FFI.
 
 #### `calc_state.goose` (calculator engine + Sudoku solver)
-- `CalcState` struct and sequential desk-calculator semantics: `input_digit`, `input_decimal`, `input_op`, `evaluate`, `clear`, `get_display`.
-- `evaluate()` applies the pending operation left-to-right and stores the result; `Equals` snapshots the expression before evaluation for history.
-- Division by zero enters error state.
+- `CalcState` struct and sequential desk-calculator semantics: `input_digit`, `input_decimal`, `backspace`, `toggle_sign`, `clear_entry`, `percent`, `input_op`, `evaluate`, `clear`, `get_display`.
+- `Op` includes `Pow`; `SciOp` covers sqrt, square, reciprocal, factorial, ln, log10, sin, cos, tan, pi, e. `apply_sci()` validates inputs and rejects non-finite results.
+- Raw entry buffer preserves typed digits for editing/backspace; entry digit/size and magnitude limits guard input.
+- Memory register (`memory_clear/recall/add/sub`); repeat-equals state (`last_op`, `last_rhs`, `has_last_op`) with `clear_repeat()`; `recall_value()` loads history values; `paste_value()` inserts parsed clipboard values.
+- Error state handling: `enter_error()` clears operations/raw/repeat state; division by zero, invalid scientific input, and non-finite results enter error state.
 - Sudoku helpers: validity checks, MRV/bitmask backtracking solver, puzzle counting/uniqueness support used from `calc_layout.goose`.
 
 #### `calc_format.goose` (number formatting)
 - `format_number(v)` routes NaN → `"Error"`, ±Inf → `"Infinity"`/`"-Infinity"`, `|v| >= 1e16` or `0 < |v| < 1e-9` → `format_sci(v)`, otherwise `format_dec(v)`.
-- `format_dec(v)` uses a single scaled-integer rounding step (no repeated multiply/subtract), trims trailing zeros, max 16 characters.
-- `format_sci(v)` outputs `1.234567e+20`-style strings, mantissa in `[1, 10)`, 6 fraction digits.
+- `format_dec(v)` uses a single scaled-integer rounding step (no repeated multiply/subtract), trims trailing zeros, max 16 characters; falls back to scientific notation if rounding would overflow the fixed buffer or a negative value needs 16 integer digits.
+- `format_sci(v)` outputs `1.234568e+15`-style strings, mantissa in `[1, 10)` rounded half-up to 6 fraction digits with carry/exponent adjustment, exponent bounded to `+320`/`-324`.
 
-#### `calc_history.goose` (history ring buffer)
-- `HistoryEntry { text: u8[128], ok: bool }`, capacity 32, `history_push` overwrites the oldest entry when full.
-- `history_save` / `history_load` are stubs: history is session-only (`history_load` always returns a new empty history).
+#### `calc_history.goose` (history ring buffer + persistence)
+- `HistoryEntry { text: u8[128], ok: bool, value: f64 }`, capacity 32, `history_push` overwrites the oldest entry when full and auto-saves.
+- `history_clear` and `history_delete_newest` mutate/save; newest-first accessors `history_value_newest`, `history_ok_newest`.
+- Persistence: `<data_path>/history.txt`, one line per entry oldest→newest `<0|1>|<value>|<text>\n`. Values are written as `0x` + 16 hex digits of the IEEE-754 f64 bits (`binary::bits_of_f64`) for bit-exact recall; loader also accepts decimal via `parse_flt`, skips malformed/non-finite lines, and keeps the newest 32 valid entries. Writes are atomic via `write_file_atomic`.
+
+#### `calc_storage.goose` (settings + Sudoku persistence)
+- `Settings { sound: bool, haptics: bool, theme: i32 }`, defaults sound/haptics on and dark theme (`0`).
+- `settings_load()` / `settings_save()` read/write `<data_path>/settings.txt` as three `0`/`1` lines (`sound`, `haptics`, `theme`); invalid files fall back to defaults.
+- `sudoku_save()` writes a validated `GCSUDOKU1` text record (header, 81 values, 81 fixed, 81 solution, 81 wrong, cursor, solved, highlight, difficulty, mistakes, game_over, showing_difficulty) atomically to `<data_path>/sudoku.txt`.
+- `sudoku_load_into()` parses/validates ranges and trailing whitespace into a temporary game, committing to the destination only when fully valid (unchanged on failure); `sudoku_config_valid()` enforces structural invariants.
 
 #### `calc_layout.goose` (geometry + Sudoku model)
-- `Rect` (`x1,y1,x2,y2: f32`), `Layout` (20 button rects, history panel, width/height), `UIState` (layout, history visibility, pressed button index, flash frames).
-- `compute(w, h)` builds the 4×5 button grid and history panel; constants include `DISPLAY_H_FRAC=0.20`, `PANEL_W_FRAC=0.80`, `PANEL_H_FRAC=0.80`, `BTN_COLS=4`, `BTN_ROWS=5`, `BTN_COUNT=20`.
+- `Rect` (`x1,y1,x2,y2: f32`), `Layout` (42 button rects, history/settings panel `hist_panel`, display rect, width/height), `UIState` (layout, history visibility, pressed button index, flash frames, history scroll offset, settings visibility).
+- 6×7 grid (`BTN_COLS=6`, `BTN_ROWS=7`, `BTN_COUNT=42`, `BTN_ACTIVE=41`); `BTN_SLOTS` maps row-major slots to button ids 0–40 with slot 41 = `-1` empty. Button ids 0–17 are preserved from the old layout for cheat compatibility.
+- `compute(w, h)` builds responsive geometry: portrait stacks display card above keypad; landscape puts display card on the left (~36% usable width) and keypad on the right. Constants include `DISPLAY_H_FRAC=0.20`, `PANEL_W_FRAC=0.80`, `PANEL_H_FRAC=0.80`, display/keypad margins and gaps.
+- Overlay geometry shared by draw + hit testing: `hist_close_rect`, `hist_clear_rect`, `hist_up_rect`, `hist_down_rect`, `hist_row_rect`, `hist_row_delete_rect`, `settings_btn_rect`, `calc_hist_visible_rows`.
 - `SudokuDifficulty { Easy, Medium, Hard }` with fill counts 40/32/26; `SudokuGame` holds values, fixed mask, solution, wrong mask, cursor, solved flag, highlight number, mistakes, difficulty dialog/game-over flags, mistake message timer. The chosen difficulty is stored in `game.difficulty` and preserved by `sudoku_restart_puzzle` / `sudoku_select_cell`.
 - `SudokuLayout` + `compute_sudoku_layout(w, h)` provide the shared responsive board/keypad/header/dialog geometry, with hit-test helpers `sudoku_board_cell_at`, `sudoku_button_at`, `sudoku_difficulty_at`, and `sudoku_slot_id` used by both drawing and input.
 - xorshift RNG (`SimpleRng`) and the Sudoku puzzle generator (with `sudoku_removal_keeps_unique` uniqueness checks).
 
 #### `calc_hit.goose` (calculator hit testing)
-- `button_at(lay, x, y)` returns active button index 0–17 or -1 (slots 18–19 are empty).
-- `in_hist_close` / `in_hist_panel` test the history overlay close button and panel bounds.
+- `button_at(lay, x, y)` returns active button index 0–40 or -1 (loop bounded by `BTN_ACTIVE`; slot 41 is empty).
+- History hit helpers: `in_hist_close`, `in_hist_panel`, `in_hist_clear`, `in_hist_up`, `in_hist_down`, `hist_visible_rows`, `hist_row_at` (excludes delete button), `hist_delete_at`.
+- Settings hit helpers: `in_settings_panel`, `settings_button_at` (close checked before the three setting buttons; returns 0 sound, 1 haptics, 2 theme, 3 close, -1 none).
 - Sudoku board/keypad/difficulty hit tests live in `calc_layout.goose` (`sudoku_board_cell_at`, `sudoku_button_at`, `sudoku_difficulty_at`) so drawing and input share the same geometry.
 
 #### `calc_dispatch.goose` (actions)
-- `Action` enum: `None`, `Digit { d }`, `Decimal`, `Add`, `Sub`, `Mul`, `Div`, `Equals`, `Clear`, `History`, `DismissCrash`.
-- `action_for(i)`, `label_for(i)`, `label_for_sudoku(i)` map button indices to actions/labels.
-- `build_history_entry(...)` produces `"left op right = result"`; `apply(state, hist, ui, a)` mutates state/history/UI.
+- `Action` enum: `None`, `Digit { d }`, `Decimal`, `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Equals`, `Clear`, `ClearEntry`, `Backspace`, `ToggleSign`, `Percent`, `MemoryClear`, `MemoryRecall`, `MemoryAdd`, `MemorySubtract`, `Copy`, `Paste`, `Settings`, `Sci { op }`, `History`, `DismissCrash`.
+- `action_for(i)` maps button ids 0–40 exactly; `label_for(i)` maps calculator labels; `label_for_sudoku(i)` maps Sudoku keypad slots.
+- `build_history_entry(...)` produces `"left op right = result"` (including `^`); `apply(state, hist, ui, a)` mutates state/history/UI, pushes history entries on equals/repeat-equals/error, handles clipboard copy/paste and overlay toggles.
 
 #### `calc_draw.goose` (2D drawing)
-- `draw_calculator`, `draw_history`, `draw_crash`, `draw_sudoku`, difficulty/game-over dialog, and mistake message rendering.
-- Calculator drawing: navy gradient background, rounded shadowed display card with auto-shrinking right-aligned result, responsive gapped rounded keypad with color hierarchy and pressed states, rounded history overlay (newest first, as many rows as fit — no scrolling).
+- `draw_calculator(lay, state, highlight, theme)`, `draw_history`, `draw_settings`, `draw_crash`, `draw_sudoku`, difficulty/game-over dialog, and mistake message rendering; all themed dark/light.
+- Calculator drawing: navy/light gradient background, rounded shadowed display card with `GOOSECALC` header (auto-shrinking), optional `M` memory indicator and local `HH:MM` clock, auto-shrinking right-aligned result, responsive gapped rounded keypad with color hierarchy, auto-shrinking button labels, and pressed highlights.
+- History drawing: rounded overlay with auto-fitting title, `CLR`/close buttons, scrollable newest-first rows with delete `x` and text fit/truncation, `NEWER`/`OLDER` footer + position indicator, empty-state pill.
+- Settings drawing: rounded overlay with auto-fitting title/close and Sound/Haptics/Theme buttons reflecting current state (close button drawn last).
 - Sudoku drawing: shared `SudokuLayout` geometry, gradient background, rounded header with difficulty badge and 3 mistake pips, rounded board card with box/cell shading, peer/match/wrong/selection highlights, auto-scaled centered digits, rounded responsive keypad, solved banner, and rounded mistake/difficulty/game-over modals.
 
 #### `fbw_core.goose` (Fractal Block World simulation)
 - Pure simulation with no imports/rendering dependencies (`fbw_gl` rendering lives in C, mobile UI in `fbw_mobile.goose`).
 - Global state `root struct fbw_state`: active `16^3` chunk (`CHUNK_DIM=16`, `CHUNK_VOL=4096`), depth stack (`MAX_NEG_DEPTH=-128` .. `MAX_POS_DEPTH=3000`), up to 5 parent layers, deterministic inward subchunk cache, ring-ordered neighbor chunks (radius 1–3), player kinematics/stats, 10 weapons, entities/shots/particles, markers, RNG, screens/modals.
-- Content: 24 biomes, 60 block types, 38 entity kinds (including bosses), procedural per-biome generators, authentic weapon modes/ammo caps, shield/health/armor/XP formulas, stations (Buy/Sell/Black Market/Upgrade), lore tomes, arcade minigame, trophies, mutators, shrink/grow/teleport rings, fractal scale transitions, `step_simulation` frame update.
+- Content: 24 biomes, 60 block types, 38 entity kinds (including bosses), procedural per-biome generators, authentic weapon modes/ammo caps, shield/health/armor/XP formulas, stations (Buy/Sell/Black Market/Upgrade), lore tomes, arcade minigame, trophies, mutators, shrink/grow/teleport rings, fractal scale transitions, `step_simulation` frame update. Math globals use `FBW_*`/`fbw_*` names to avoid colliding with `import math` in other modules.
 
 #### `fbw_mobile.goose` (FBW UI + control layer)
 - `MobileController` and per-control scale/offset arrays for the touch layout; multi-touch pointer routing (`fbw_mobile_pointer`), flight stick, look zone, combat/action buttons, weapon strip, HUD, modals, pause menu, guides (F1–F5), UI editor.
@@ -130,11 +158,15 @@ Notes:
 #### `main.c`
 - `int main(int argc, char** argv)` entry called by rawdrawandroid's NativeActivity glue.
 - Startup order: read previous `crash.log` into `g_crash_text` (before truncation), `crash_reporter_init(g_data_path)`, `goose_init()`, `CNFGSetupFullscreen`, `sound_init()`, then loop: `CNFGHandleInput()` → clear → `goose_draw()` → `CNFGSwapBuffers()`.
-- `g_data_path` = `externalDataPath` if present, else `internalDataPath` (used for `crash.log` and as fallback for saves). `g_save_path` = `internalDataPath` if present, else `g_data_path` (FBW save location).
-- Android callbacks forward to Goose: `HandleButton`/`HandleMotion` → `goose_handle_pointer` (pointer id + event type; click SFX played for non-FBW taps), `HandleKey` (back) → `goose_handle_back()` (if it returns 0, activity finishes).
-- Lifecycle: `HandleSuspend`/`HandleDestroy` stop/pause BGM and call `goose_handle_suspend()` (FBW saves); `HandleResume` clears suspend, calls `goose_force_resize()`, and resumes BGM if `goose_is_fbw()`.
-- Visibility-default C bridge functions for CNFG state, screen size, data path, crash text/len/clear, integer-only `goose_draw_rect`, and the i32 byte-staged text buffer (`goose_text_clear/append/draw/width`, 640-byte staging buffer, font8x8 bitmap rendering).
-- Audio (OpenSL ES): 44.1 kHz procedural SFX bank with 13 sounds — click (kind 0) plus 12 FBW SFX (kinds 1–12: plasma, laser, explode, warp, pickup, hurt, EMP, cannon, minigun, railgun, nuke, level-up). Non-FBW clicks use `sound_click()`; `fbw_sound_fx(kind)` accepts only kinds 1–12 (kind 0 and >= 13 are ignored). BGM decoded once from `fbw_bgm_data.h` with minimp3 (16 kHz mono) and streamed via buffer queue (`fbw_bgm_start/stop/pause/resume/is_playing`).
+- `g_data_path` = `externalDataPath` if present, else `internalDataPath` (used for `crash.log`, `history.txt`, `settings.txt`, `sudoku.txt`). `g_save_path` = `internalDataPath` if present, else `g_data_path` (FBW save location).
+- Android callbacks forward to Goose:
+  - `HandleButton`/`HandleMotion` → `goose_handle_pointer` (no unconditional click; Goose plays feedback only on real hits).
+  - `HandleKey`: Back (keycode 4, down) → `goose_handle_back()` (if it returns 0, activity finishes); key-ups ignored; key-downs normalized to Goose keycodes (Enter, DEL/FORWARD_DEL, Escape, Space, DPAD up/down for history, numpad 144–161 + KEYCODE_PLUS 81) and forwarded to `goose_handle_key(k)`.
+  - `CNFGEGLDriver.c` offsets printable Unicode by 10000 for key-down/key-up so `main.c` can distinguish printable characters from named Android keycodes.
+- Shared JNI helpers (`goose_jni_attach`/`goose_jni_detach`, exception clearing, decor-view lookup) used by haptics, clipboard, accessibility, and orientation.
+- Lifecycle: `HandleSuspend`/`HandleDestroy` pause/stop BGM and call `goose_handle_suspend()` (FBW save + BGM pause, otherwise calculator history/settings/Sudoku persistence); `HandleResume` clears suspend, calls `goose_force_resize()`, and resumes BGM if `goose_is_fbw()`.
+- Visibility-default C bridge functions: CNFG state, screen size, data path, crash text/len/clear, integer-only `goose_draw_rect`, staged text (`goose_text_clear/append/draw/width`, 640-byte staging buffer, font8x8 bitmap rendering), `goose_ui_click`, `goose_haptic` (JNI `performHapticFeedback` KEYBOARD_TAP=3), clipboard shims (`g_clip_buf[1024]`, JNI `ClipData.newPlainText` + `setPrimaryClip`, JNI `getPrimaryClip` read with exception-safe UTF conversion), `goose_local_hhmm` (local wall clock hour*100+minute), `goose_a11y_set`/`goose_a11y_announce` (decor View content description / `announceForAccessibility`).
+- Audio (OpenSL ES): 44.1 kHz procedural SFX bank with 13 sounds — click (kind 0) plus 12 FBW SFX (kinds 1–12: plasma, laser, explode, warp, pickup, hurt, EMP, cannon, minigun, railgun, nuke, level-up). Non-FBW clicks use `sound_click()` via `goose_ui_click()`; `fbw_sound_fx(kind)` accepts only kinds 1–12 (kind 0 and >= 13 are ignored). BGM decoded once from `fbw_bgm_data.h` with minimp3 (16 kHz mono) and streamed via buffer queue (`fbw_bgm_start/stop/pause/resume/is_playing`).
 - FBW save persistence (integer-only, no pointers): `fbw_save_begin/push_i32/commit`, `fbw_load_begin/pop_i32/end`, `fbw_save_delete`, `fbw_save_exists`. File `fbw_save.bin` with header (`'FBWS'` magic, version 1, element count, FNV-1a checksum) written to `fbw_save.tmp` then renamed atomically; max 65536 i32 values.
 - JNI orientation: `fbw_set_orientation(landscape)` requests `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` (6) when non-zero, else `SCREEN_ORIENTATION_UNSPECIFIED` (-1), with exception-safe JNI lookups.
 - `fbw_now_ms()` monotonic millisecond clock; clean exit calls `fbw_bgm_stop()`, `goose_handle_suspend()`, `crash_clear()`, `goose_exit()`.
@@ -142,7 +174,7 @@ Notes:
 #### `crash.c` / `crash.h`
 - Installs `SA_SIGINFO` handlers for SIGSEGV/SIGABRT/SIGBUS/SIGFPE/SIGILL.
 - On signal: writes `signal:`, `fault:`, `pc:`, `lr:`, `sp:` lines to the open log fd, resets handler, re-raises.
-- Writes a startup marker on launch; `crash_clear()` unlinks `crash.log` on clean exit only; `crash_read()` helper exists (not used by `main.c`, which reads the previous log directly).
+- Writes a startup marker on launch; `crash_clear()` unlinks `crash.log` on clean exit or when dismissed; `crash_read()` helper exists (not used by `main.c`, which reads the previous log directly).
 
 #### `fbw_gl.c` / `fbw_gl.h`
 - OpenGL ES 2.0 renderer using rawdrawandroid's ES 2.0 EGL context (GLES 3 headers/library linked, GLSL ES 1.00 shaders with explicit attribute locations): procedural sky/stars/clouds/sun shader and world shader with 4-corner AO, material styles, fog, sun, point lights (`fbw_gl_push_light`), flash/tint.
@@ -154,12 +186,14 @@ Notes:
 `g_game_mode`: `0` calculator, `1` Sudoku, `2` Fractal Block World.
 
 Cheat codes are button-index sequences checked only in calculator mode (any mismatch resets progress):
-* **Sudoku**: `CHEAT_SEQ = [6,2,15,4,9,12,3,6,2,14]` → `6 9 + 4 2 0 / 6 9 =`. The final `=` completes the sequence and returns before `action_for`/`apply`, so the calculator never evaluates `69 + 420 / 69`. Enters mode 1 with the difficulty dialog visible.
+* **Sudoku**: `CHEAT_SEQ = [6,2,15,4,9,12,3,6,2,14]` → `6 9 + 4 2 0 / 6 9 =`. The final `=` completes the sequence and returns before `action_for`/`apply`, so the calculator never evaluates `69 + 420 / 69`. Enters mode 1; resumes an in-progress saved puzzle, or shows the difficulty dialog when the game is fresh, solved, in game-over, or showing the picker.
 * **FBW**: `FBW_SEQ = [8,12,15,8,6,2,14,14]` → `1 0 + 1 6 9 = =`. The first `=` does not complete the sequence so it is dispatched normally as calculator `Equals` (`10 + 169 = 179`); the second `=` completes the sequence: sets mode 2, requests landscape orientation, calls `fbw_mobile_enter()`, starts BGM, plays SFX.
 
-Sudoku: difficulty dialog blocks board input; 3 mistakes → game over dialog → difficulty picker; `EXIT` button returns to calculator; back key exits only when no dialog is showing.
+Sudoku: difficulty dialog blocks board input; 3 mistakes → game over dialog → difficulty picker; `EXIT` button returns to calculator; back key exits only when no dialog is showing. State is saved after every mutation and restored at boot; failed load/corrupt file starts fresh with the picker.
 
 FBW: `fbw_should_exit_to_calc()` is polled in pointer/touch/draw paths; on exit it saves immediately, stops BGM, clears the flag, returns to mode 0, unlocks orientation, and clears the layout. Back key during play saves and opens the pause screen (or returns to play from a modal).
+
+Calculator back/suspend: overlays close first on back; otherwise calculator persists state and returns 0 to finish the activity. Suspend persists history/settings/Sudoku (or FBW save + BGM pause).
 
 ## FFI Contract
 
@@ -170,6 +204,7 @@ FBW: `fbw_should_exit_to_calc()` is polled in pointer/touch/draw paths; on exit 
   - `goose_handle_touch(x, y, bDown) -> i32`
   - `goose_draw()`
   - `goose_handle_back() -> i32`
+  - `goose_handle_key(keycode) -> i32`
   - `goose_force_resize()`
   - `goose_handle_suspend()`
   - `goose_is_fbw() -> i32`
@@ -179,8 +214,9 @@ FBW: `fbw_should_exit_to_calc()` is polled in pointer/touch/draw paths; on exit 
 
 ## Persistence & Audio
 
+* **Calculator/Sudoku:** `history.txt`, `settings.txt`, and `sudoku.txt` in `data_path()` (`externalDataPath` when available, else `internalDataPath`), written atomically via the Goose `os` helpers; formats and validation are described in [calculator-logic.md](calculator-logic.md).
 * **FBW save:** `fbw_save.bin` in the app-private internal data directory (fallback external data path), checked header/version/count/FNV-1a checksum, atomic temp-write + rename, autosave + save on pause/suspend/exit.
-* **Calculator/Sudoku:** no persistence; history and game state are in-memory only.
-* **Crash log:** `crash.log` in `externalDataPath` if available (file-manager visible), else `internalDataPath`. Deleted on clean exit.
-* **Audio:** OpenSL ES click + 12 FBW SFX (procedural PCM) and looping BGM decoded from the embedded MP3 with minimp3.
+* **Crash log:** `crash.log` in `externalDataPath` if available (file-manager visible), else `internalDataPath`. Deleted on clean exit or when the on-screen crash viewer is dismissed.
+* **Audio:** OpenSL ES click + 12 FBW SFX (procedural PCM) and looping BGM decoded from the embedded MP3 with minimp3. Calculator click/haptic feedback is gated by settings; C only plays clicks when Goose calls `ui_click()` for real hits.
+* **Accessibility:** Goose stages text through the i32-only text buffer and calls C JNI shims to set the decor view's content description and announce results.
 * **Graphics:** rawdrawandroid CNFG for calculator/Sudoku/HUD 2D rendering; custom `fbw_gl.c` for FBW 3D rendering with state handshake back to CNFG.

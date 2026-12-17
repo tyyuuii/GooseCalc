@@ -1,9 +1,9 @@
 // fbw_core.goose — Pure Simulation & Fractal World Engine for Fractal Block World (Xar)
 // Zero terminal/rendering dependency so core mechanics can be unit-tested directly.
 
-const PI: f64 = 3.14159265358979323846;
-const TAU: f64 = 6.28318530717958647692;
-const HALF_PI: f64 = 1.57079632679489661923;
+const FBW_PI: f64 = 3.14159265358979323846;
+const FBW_TAU: f64 = 6.28318530717958647692;
+const FBW_HALF_PI: f64 = 1.57079632679489661923;
 
 const CHUNK_DIM: i32 = 16;
 const CHUNK_VOL: i32 = 4096;
@@ -558,17 +558,17 @@ fn fsqrt(x: f64) -> f64 {
     return g;
 }
 
-fn wrap_angle(a_in: f64) -> f64 {
+fn fbw_wrap_angle(a_in: f64) -> f64 {
     var a: f64 = a_in;
-    while a > PI { a = a - TAU; }
-    while a < -PI { a = a + TAU; }
+    while a > FBW_PI { a = a - FBW_TAU; }
+    while a < -FBW_PI { a = a + FBW_TAU; }
     return a;
 }
 
 fn fsin(x_in: f64) -> f64 {
-    var x: f64 = wrap_angle(x_in);
-    if x > HALF_PI { x = PI - x; }
-    if x < -HALF_PI { x = -PI - x; }
+    var x: f64 = fbw_wrap_angle(x_in);
+    if x > FBW_HALF_PI { x = FBW_PI - x; }
+    if x < -FBW_HALF_PI { x = -FBW_PI - x; }
     let x2 = x * x;
     let x3 = x2 * x;
     let x5 = x3 * x2;
@@ -578,7 +578,7 @@ fn fsin(x_in: f64) -> f64 {
 }
 
 fn fcos(x_in: f64) -> f64 {
-    return fsin(x_in + HALF_PI);
+    return fsin(x_in + FBW_HALF_PI);
 }
 
 // ---------------------------------------------------------------------------
@@ -3878,7 +3878,7 @@ fn init_new_game() {
     st.py = 3.2;
     st.pz = 5.2;
     st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
-    st.yaw = HALF_PI;
+    st.yaw = FBW_HALF_PI;
     st.pitch = -0.04;
     st.roll = 0.0;
     st.yaw_vel = 0.0;
@@ -4031,7 +4031,7 @@ fn respawn_at_tutorial_preserving_progress() {
     st.py = 3.2;
     st.pz = 5.2;
     st.vx = 0.0; st.vy = 0.0; st.vz = 0.0;
-    st.yaw = HALF_PI;
+    st.yaw = FBW_HALF_PI;
     st.pitch = -0.04;
     st.roll = 0.0;
     st.yaw_vel = 0.0;
@@ -6343,7 +6343,7 @@ fn step_simulation(dt_ms: i32) {
 
     // Smooth Angular Velocity Looking (matching jet mode flight inertia)
     if fabs(st.yaw_vel) > 0.0005 || fabs(st.pitch_vel) > 0.0005 {
-        st.yaw = wrap_angle(st.yaw + st.yaw_vel * dt);
+        st.yaw = fbw_wrap_angle(st.yaw + st.yaw_vel * dt);
         st.pitch = fclamp(st.pitch + st.pitch_vel * dt, -1.25, 1.25);
         if fabs(st.pitch) >= 1.249 { st.pitch_vel = 0.0; }
         let turn_decay = fclamp(1.0 - 9.2 * dt, 0.08, 0.96);

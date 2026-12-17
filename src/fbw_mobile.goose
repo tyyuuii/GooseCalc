@@ -631,9 +631,9 @@ fn fbw_load_game() -> i32 {
     st.vx = (fbw_load_pop_i32() as f64) / 10000.0;
     st.vy = (fbw_load_pop_i32() as f64) / 10000.0;
     st.vz = (fbw_load_pop_i32() as f64) / 10000.0;
-    st.yaw = wrap_angle((fbw_load_pop_i32() as f64) / 100000.0);
+    st.yaw = fbw_wrap_angle((fbw_load_pop_i32() as f64) / 100000.0);
     st.pitch = fclamp((fbw_load_pop_i32() as f64) / 100000.0, -1.35, 1.35);
-    st.roll = wrap_angle((fbw_load_pop_i32() as f64) / 100000.0);
+    st.roll = fbw_wrap_angle((fbw_load_pop_i32() as f64) / 100000.0);
 
     // 4. Stats & Economy
     st.hp = clamp_i(fbw_load_pop_i32(), 1, 1000000);
@@ -1781,10 +1781,10 @@ fn step_mobile_controls(dt_ms: i32) {
         }
     }
     if g_mob.hold_roll_l != 0 {
-        st.roll = wrap_angle(st.roll - 1.8 * dt_s);
+        st.roll = fbw_wrap_angle(st.roll - 1.8 * dt_s);
     }
     if g_mob.hold_roll_r != 0 {
-        st.roll = wrap_angle(st.roll + 1.8 * dt_s);
+        st.roll = fbw_wrap_angle(st.roll + 1.8 * dt_s);
     }
     if g_mob.hold_fire != 0 {
         if st.fire_cd_ms <= 0 {
@@ -3416,7 +3416,7 @@ fn fbw_mobile_pointer(x: i32, y: i32, pid_in: i32, ev_type: i32) {
                 }
             }
         } else if g_mob.ptrs[pid].role == ACT_LOOK && st.screen == SCREEN_PLAY {
-            st.yaw = wrap_angle(st.yaw + (dx as f64) * 0.0042);
+            st.yaw = fbw_wrap_angle(st.yaw + (dx as f64) * 0.0042);
             st.pitch = fclamp(st.pitch - (dy as f64) * 0.0042, -1.35, 1.35);
             st.turning_ms = 120;
         } else if g_mob.ptrs[pid].role == ACT_STICK {
