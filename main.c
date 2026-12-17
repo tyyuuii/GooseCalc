@@ -372,11 +372,19 @@ static void sound_init(void) {
         double t = (double)i / CLICK_RATE;
         double att = (i < 44) ? ((double)i / 44.0) : 1.0;
 
-        // 0: SFX_CLICK (60ms tactile 1800 Hz UI click)
+        // 0: SFX_CLICK (60ms gentle UI tick: mellow 900 Hz sine, soft attack,
+        // lower level, and a smooth fade-out instead of a sharp transient)
         if (i < g_sfx_len[0]) {
-            double env = exp(-t * 55.0);
-            double s = sin(2.0 * M_PI * 1800.0 * t) * env * att;
-            g_sfx_pcm[0][i] = clamp_pcm(s * 12000.0);
+            double dur = (double)g_sfx_len[0] / (double)CLICK_RATE;
+            double p = t / dur;
+            int att_n = CLICK_RATE * 4 / 1000;
+            double soft_att = 1.0;
+            if (i < att_n) {
+                soft_att = 0.5 - 0.5 * cos(M_PI * (double)i / (double)att_n);
+            }
+            double env = soft_att * exp(-t * 42.0) * (1.0 - p);
+            double s = sin(2.0 * M_PI * 900.0 * t) + 0.12 * sin(4.0 * M_PI * 900.0 * t);
+            g_sfx_pcm[0][i] = clamp_pcm(s * env * 5200.0);
         }
 
         // 1: SFX_PLASMA (90ms swept 980 -> 320 Hz crisp blaster)
