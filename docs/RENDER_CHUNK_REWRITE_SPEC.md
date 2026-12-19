@@ -7,6 +7,14 @@ Scope: 3D renderer (`fbw_gl.c`), renderer state protocol, renderer-related trans
 Out of scope beyond Part II: other gameplay rules, world/content generation output, save format,
 block/entity IDs, calculator, audio.
 
+> **Superseded technology note (2026-12-19):** the OpenGL ES 2.0 / GLSL ES 1.00 constraint in §4.3,
+> §8.3, §11 and §15, and the context/version assumptions throughout this plan, are superseded by
+> [`docs/RENDER_ES3_MIGRATION_SPEC.md`](RENDER_ES3_MIGRATION_SPEC.md). The v2 single-owner data model,
+> bundle semantics, depth doctrine, test corpus and phases here remain the foundation; the ES3 spec
+> defines the target runtime (ES 3.2→3.1→3.0 with deliberate ES2 fallback), shared GL platform layer,
+> VAO/slab implementation details, remaining glitch fixes and completion gates. Where the two
+> documents differ on graphics API or shader version, the ES3 migration spec wins.
+
 ---
 
 ## 1. Executive summary
@@ -203,12 +211,13 @@ the state combinations instead of enumerating them.
   New renderer FFI functions must be declared in `src/fbw_bridge.goose` and implemented with default
   visibility in `fbw_gl.c` (the preview host links the real `fbw_gl.c`, so it gets the implementations
   automatically; `src/calc_main.goose`/generated `calc_main.c` must not be hand-edited).
-- **OpenGL ES 2.0 / GLSL ES 1.00 compatibility:** keep `#version 100`-compatible shaders, explicit
-  attribute locations, no VAOs, no instancing, no ES3-only calls in the shipped path. Keep highp/mediump
-  fallback logic valid on GPUs without fragment highp. 16-bit depth must work.
+- **OpenGL ES / GLSL baseline (superseded — see `docs/RENDER_ES3_MIGRATION_SPEC.md`):** the original
+  ES 2.0 / GLSL ES 1.00 constraint is replaced by an explicit OpenGL ES 3.x runtime path (GLSL ES
+  3.00, VAOs, indexed slab meshes) with a tested ES 2.0 fallback. 16-bit-safe depth remains required.
 - **rawdrawandroid state handshake:** after 3D rendering, restore GL state needed by CNFG 2D (attribute
   enables/pointers, array buffer 0, program 0, depth test off, depth mask false, cull off, blend on,
-  correct blend func). HUD overlays and modal screens must remain identical.
+  correct blend func), plus the ES3 VAO/scissor/state save-restore contract defined in the migration
+  spec. HUD overlays and modal screens must remain identical.
 - **Build wiring:** if new C source files are introduced, update `Makefile` `SRC` and
   `tools/fbw_preview/fbw_preview.sh` dependency/compile lists together. Prefer keeping internals in
   `fbw_gl.c` unless size becomes unmanageable; the protocol is independent of file layout.
