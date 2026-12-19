@@ -1,0 +1,83 @@
+# Mobile UI verification at 1280x720: all screens incl new roguelite modals.
+tick 12
+state
+capture fbw_preview_out/verify_play.png
+
+screen 0
+tick 2
+capture fbw_preview_out/verify_title.png
+
+screen 2
+tick 2
+capture fbw_preview_out/verify_buy.png
+
+screen 3
+tick 2
+capture fbw_preview_out/verify_sell.png
+
+screen 4
+tick 2
+capture fbw_preview_out/verify_black_market.png
+
+screen 5
+tick 2
+capture fbw_preview_out/verify_pause.png
+
+screen 6
+tick 2
+capture fbw_preview_out/verify_info_f1.png
+
+screen 7
+tick 2
+capture fbw_preview_out/verify_info_f2.png
+
+screen 8
+tick 2
+capture fbw_preview_out/verify_info_f3.png
+
+screen 9
+tick 2
+capture fbw_preview_out/verify_info_f4.png
+
+screen 10
+tick 2
+capture fbw_preview_out/verify_info_f5.png
+
+screen 11
+tick 2
+capture fbw_preview_out/verify_tome.png
+
+screen 12
+tick 2
+capture fbw_preview_out/verify_victory.png
+
+screen 13
+tick 2
+capture fbw_preview_out/verify_upgrade.png
+
+screen 15
+tick 2
+capture fbw_preview_out/verify_arcade.png
+
+screen 16
+tick 2
+capture fbw_preview_out/verify_summary.png
+
+screen 17
+tick 2
+capture fbw_preview_out/verify_relic.png
+
+screen 18
+tick 2
+capture fbw_preview_out/verify_run_map.png
+
+screen 19
+tick 2
+capture fbw_preview_out/verify_meta.png
+
+screen 20
+tick 2
+capture fbw_preview_out/verify_confirm.png
+
+screen 1
+tick 2

@@ -1,0 +1,8 @@
+# Start a descent and leave it active (saves via mobile_start_new_run).
+tick 12
+screen 5
+tick 2
+tap 430 276
+tick 3
+state
+capture fbw_preview_out/save_run_active.png

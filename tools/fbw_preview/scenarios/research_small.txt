@@ -1,0 +1,41 @@
+# Research audit scenario: 640x360 layout/scaling check.
+# Run from repo root:
+#   tools/fbw_preview/fbw_preview.sh --width 640 --height 360 --script tools/fbw_preview/scenarios/research_small.txt
+
+tick 12
+capture fbw_preview_out/small_play.png
+
+screen 5
+tick 2
+capture fbw_preview_out/small_pause.png
+
+screen 2
+tick 2
+capture fbw_preview_out/small_buy.png
+
+screen 13
+tick 2
+capture fbw_preview_out/small_upgrade.png
+
+screen 7
+tick 2
+capture fbw_preview_out/small_info_f2.png
+
+screen 12
+tick 2
+capture fbw_preview_out/small_victory.png
+
+screen 15
+tick 2
+capture fbw_preview_out/small_arcade.png
+
+screen 11
+tick 2
+capture fbw_preview_out/small_tome.png
+
+screen 14
+tick 2
+capture fbw_preview_out/small_ui_editor.png
+
+screen 1
+tick 2

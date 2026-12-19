@@ -1,0 +1,106 @@
+# rewrite_space_planet_approach.txt — Phase 0 baseline repro corpus.
+# Outer Space -> Ying Planet (8,7,8) -> shrink into tutorial (depth 0) ->
+# nested subdivisible Black Cube (depth 1) -> nested depth 2 approach.
+# Deterministic; animation time advances only via `tick` (same dt each run).
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_space_planet_approach.txt
+#   fbw_preview --width 640 --height 360 --depth-bits 16 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_space_planet_approach.txt
+# Output names expand {w}/{h}/{depthbits} so all combinations are distinct.
+
+tick 10
+state
+stats
+
+# --- Outer Space approach to the Ying Planet block at (8,7,8) ---
+enterspace 8 7 8
+tick 4
+pose 8.5 7.2 3.2 90 0 0
+tick 6
+state
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_01_far.png
+
+pose 8.5 7.2 4.6 90 -4 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_02_mid.png
+
+pose 8.5 7.2 5.8 90 -6 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_03_near.png
+
+pose 8.5 7.2 6.8 90 -8 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_04_nearer.png
+
+pose 8.5 7.4 7.4 90 -10 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_05_close.png
+
+pose 8.5 7.6 7.8 90 -12 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_06_closest.png
+
+# Turn/orbit views: LOD residency must not depend on view direction.
+pose 8.5 7.2 5.2 45 -8 0
+tick 4
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_07_yaw045.png
+
+pose 8.5 7.2 5.2 135 -8 0
+tick 4
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_08_yaw135.png
+
+pose 8.5 7.2 5.2 60 18 0
+tick 4
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_09_pitch_up.png
+
+pose 8.5 10.8 5.2 70 -35 0
+tick 4
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_10_above.png
+
+# --- Shrink into the Ying Planet block -> tutorial at depth 0 ---
+pose 8.5 7.2 7.8 90 -8 0
+tick 2
+shrink 8 7 8 25 1
+tick 8
+state
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_11_tutorial_entered.png
+
+pose 8.5 3.2 5.2 90 -2 0
+tick 8
+state
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_12_tutorial_spawn.png
+
+# Approach the embedded Black Cube at (8,2..3,9) inside the tutorial hall.
+pose 8.5 3.2 6.6 90 -4 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_13_tutorial_approach.png
+
+pose 8.5 3.2 7.8 90 -4 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_14_tutorial_close.png
+
+pose 8.5 3.2 8.4 90 -4 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_15_tutorial_closest.png
+
+# --- Nested depth 1 (Black Cube child) and depth 2 approach ---
+shrink 8 3 9 20 1
+tick 8
+state
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_16_nested_depth1.png
+
+pose 8.5 3.2 5.2 90 -6 0
+tick 8
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_17_nested_approach.png
+
+pose 8.5 3.2 7.2 90 -6 0
+tick 6
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_18_nested_close.png
+
+shrink 8 3 9 20 1
+tick 8
+state
+capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_19_nested_depth2.png
+
+stats

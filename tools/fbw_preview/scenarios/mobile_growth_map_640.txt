@@ -1,0 +1,41 @@
+# Freeplay multi-scale world map + growth continuity at 640x360.
+# Drops a Short marker (HUD MRK) and a Long marker (INFO/F4) before growing
+# 0 -> -1 Outer Space; small map modal cycles PAGE 1/3 -> 2/3 -> 3/3 on body taps.
+tick 12
+state
+capture fbw_preview_out/growth_640_before.png
+# Short marker via top bar MRK (x452..508, y7..63)
+tap 480 30
+tick 2
+capture fbw_preview_out/growth_640_short_marker.png
+# INFO opens F4 marker page; DROP LONG MARKER left half above footer
+tap 541 25
+tick 2
+capture fbw_preview_out/growth_640_info_markers.png
+tap 200 262
+tick 2
+capture fbw_preview_out/growth_640_long_marker.png
+# Close INFO back to play
+tap 541 25
+tick 2
+# GROW control (x552..616, y92..136)
+tap 584 114
+tick 3
+state
+capture fbw_preview_out/growth_640_after.png
+# MENU opens freeplay pause (top bar rightmost)
+tap 602 25
+tick 2
+capture fbw_preview_out/growth_640_pause.png
+# WORLD MAP button (row 7, second of four)
+tap 264 276
+tick 2
+capture fbw_preview_out/growth_640_map_p1.png
+# Cycle modal pages via body taps
+tap 320 160
+tick 2
+capture fbw_preview_out/growth_640_map_p2.png
+tap 320 160
+tick 2
+state
+capture fbw_preview_out/growth_640_map_p3.png

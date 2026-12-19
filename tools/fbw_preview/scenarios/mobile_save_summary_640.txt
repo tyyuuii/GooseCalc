@@ -1,0 +1,14 @@
+# Abandon a run so summary_pending=1 and it saves on confirm YES.
+tick 12
+screen 5
+tick 2
+tap 430 276
+tick 3
+tap 600 25
+tick 2
+tap 430 276
+tick 2
+tap 180 300
+tick 2
+state
+capture fbw_preview_out/save_run_summary.png

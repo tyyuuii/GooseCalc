@@ -1,0 +1,150 @@
+# rewrite_lod_matrix.txt — Phase 0 baseline repro corpus.
+# LOD on/off, lod_dist_level 1..7, view_chunk_radius 1..3, turning in place
+# near preview thresholds, near/far detail views, and block edits inside the
+# chunk and at a chunk border.
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_lod_matrix.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+tick 10
+lod 0 4 2
+pose 8.5 3.2 5.2 90 -4 0
+tick 8
+state
+stats
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_00_default_spawn.png
+
+# --- lod_dist_level sweep at default radius 2 ---
+lod 0 1 2
+tick 6
+state
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_01_level1.png
+
+lod 0 2 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_02_level2.png
+
+lod 0 3 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_03_level3.png
+
+lod 0 4 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_04_level4.png
+
+lod 0 5 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_05_level5.png
+
+lod 0 6 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_06_level6.png
+
+lod 0 7 2
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_07_level7.png
+
+# --- view_chunk_radius sweep at level 4 ---
+lod 0 4 1
+tick 8
+state
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_08_radius1.png
+
+lod 0 4 2
+tick 8
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_09_radius2.png
+
+lod 0 4 3
+tick 8
+state
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_10_radius3.png
+
+# --- LOD disabled (FULL DETAIL) vs enabled ---
+lod 1 4 2
+tick 8
+state
+stats
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_11_lod_off.png
+
+lod 0 4 2
+tick 8
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_12_lod_on.png
+
+# --- Turning in place near preview thresholds (fixed position) ---
+angles 0 -8 0
+tick 1
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_13_turn_yaw000_t1.png
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_14_turn_yaw000_settled.png
+
+angles 60 -8 0
+tick 1
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_15_turn_yaw060_t1.png
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_16_turn_yaw060_settled.png
+
+angles 120 -8 0
+tick 1
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_17_turn_yaw120_t1.png
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_18_turn_yaw120_settled.png
+
+angles 180 -8 0
+tick 1
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_19_turn_yaw180_t1.png
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_20_turn_yaw180_settled.png
+
+angles 270 -8 0
+tick 1
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_21_turn_yaw270_t1.png
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_22_turn_yaw270_settled.png
+
+# --- Near/far detail positions ---
+pose 8.5 3.2 5.2 90 -2 0
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_23_near_spawn.png
+
+pose 8.5 3.2 8.4 90 -4 0
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_24_near_cube.png
+
+pose 8.5 10.0 5.2 45 -15 0
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_25_far_mid.png
+
+pose 8.5 14.5 5.2 0 -70 0
+tick 6
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_26_far_topdown.png
+
+# --- Block edits: inside chunk and at chunk border ---
+pose 8.5 3.2 5.2 90 -4 0
+tick 6
+state
+stats
+setblk 8 2 8 1
+tick 3
+state
+stats
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_27_edit_inside.png
+
+setblk 8 2 8 0
+tick 3
+state
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_28_edit_inside_undo.png
+
+setblk 0 1 8 1
+tick 3
+state
+stats
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_29_edit_border.png
+
+setblk 0 1 8 2
+tick 3
+capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_30_edit_border_undo.png
+
+lod 0 4 2
+tick 4
+stats

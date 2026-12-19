@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef FBW_VIS_DEFAULT
 #define FBW_VIS_DEFAULT __attribute__((visibility("default")))
@@ -144,7 +145,7 @@
 #define MAX_PARTS           72
 
 // Per-frame meshing/upload budgets to eliminate streaming & turning hitches
-#define NB_REBUILD_BUDGET_PER_FRAME   16
+#define NB_REBUILD_BUDGET_PER_FRAME   24
 #define INW_L0_REBUILD_BUDGET         16
 #define INW_L1_REBUILD_BUDGET         6
 
@@ -153,6 +154,31 @@ typedef struct {
     float u, v, light, style;
     uint8_t r, g, b, a;
 } FbwVert;
+
+typedef uint16_t FbwIdx;
+
+// Indexed GPU mesh section inside a shared VBO/IBO slab. A section is capped
+// at 16383 quads (65532 vertices) so every index fits in GL_UNSIGNED_SHORT.
+#define FBW_MESH_MAX_SECTIONS 8
+#define FBW_SECTION_MAX_QUADS  16383
+#define FBW_SLAB_QUADS         16384
+#define FBW_MAX_SLABS          14
+#define FBW_VERT_BYTES_PER_QUAD (4 * (int)sizeof(FbwVert))
+#define FBW_IDX_BYTES_PER_QUAD  (6 * (int)sizeof(FbwIdx))
+#define FBW_BYTES_PER_QUAD      (FBW_VERT_BYTES_PER_QUAD + FBW_IDX_BYTES_PER_QUAD)
+
+typedef struct {
+    int slab;
+    int quad_start;
+    int quad_count;
+} FbwMeshSection;
+
+typedef struct {
+    int indexed;       // 1 if sections[] is the live GPU representation
+    int section_count;
+    int total_quads;
+    FbwMeshSection sections[FBW_MESH_MAX_SECTIONS];
+} FbwGpuMesh;
 
 typedef struct {
     int kind;
@@ -202,6 +228,15 @@ static int g_inward_grid[CHUNK_VOL];
 static GLuint g_inw_vbos[MAX_INWARD_SLOTS];
 static int g_inw_vcnt[MAX_INWARD_SLOTS];
 static uint8_t g_inw_vbo_dirty[MAX_INWARD_SLOTS];
+/* World-space origin of the geometry currently stored in each inward VBO.
+ * Kept until the replacement VBO is ready so old geometry stays visible. */
+static int g_inw_draw_x[MAX_INWARD_SLOTS];
+static int g_inw_draw_y[MAX_INWARD_SLOTS];
+static int g_inw_draw_z[MAX_INWARD_SLOTS];
+/* Slot has drawable geometry for its current metadata, and is currently
+ * skipped in the coarse shell (g_inward_grid) and safe to draw. */
+static uint8_t g_inw_ready[MAX_INWARD_SLOTS];
+static uint8_t g_inw_grid_on[MAX_INWARD_SLOTS];
 
 static uint8_t g_l1_inward[MAX_L1_INWARD_SLOTS][CHUNK_VOL];
 static int g_l1_inward_valid[MAX_L1_INWARD_SLOTS];
@@ -213,6 +248,11 @@ static int g_l1_inward_grid[CHUNK_VOL];
 static GLuint g_l1_inw_vbos[MAX_L1_INWARD_SLOTS];
 static int g_l1_inw_vcnt[MAX_L1_INWARD_SLOTS];
 static uint8_t g_l1_inw_vbo_dirty[MAX_L1_INWARD_SLOTS];
+static int g_l1_inw_draw_x[MAX_L1_INWARD_SLOTS];
+static int g_l1_inw_draw_y[MAX_L1_INWARD_SLOTS];
+static int g_l1_inw_draw_z[MAX_L1_INWARD_SLOTS];
+static uint8_t g_l1_inw_ready[MAX_L1_INWARD_SLOTS];
+static uint8_t g_l1_inw_grid_on[MAX_L1_INWARD_SLOTS];
 
 static int g_inward_tier[MAX_INWARD_SLOTS];
 static int g_l1_inward_tier[MAX_L1_INWARD_SLOTS];
@@ -240,6 +280,8 @@ static uint32_t g_beam_rgb = 0;
 static FbwVert *g_band1_verts = NULL;
 static int g_band1_cap = 0;
 static int g_band1_cnt = 0;
+static int g_band1_l0_cnt = 0;   /* first g_band1_l0_cnt verts = Layer 0 shell */
+static int g_band1_l1_cnt = 0;   /* remaining verts = Layer 1 parent base */
 
 static FbwVert *g_slot_verts = NULL;
 static int g_slot_cap = 0;
@@ -255,11 +297,21 @@ static int g_gl_ready = 0;
 static GLuint g_prog_sky = 0;
 static GLuint g_prog_world = 0;
 static GLuint g_bound_vbo = 0;
+static int g_bound_vbo_off = -1;
+static GLuint g_bound_ibo = 0;
 static GLuint g_vbo_sky = 0;
 static GLuint g_vbo_band1 = 0;
 static GLuint g_vbo_band2 = 0;
 static GLuint g_vbo_band3 = 0;
 static GLuint g_vbo_dyn = 0;
+
+static FbwGpuMesh g_band1_l0_mesh;
+static FbwGpuMesh g_band1_l1_mesh;
+static FbwGpuMesh g_band2_mesh;
+static FbwGpuMesh g_band3_mesh;
+static FbwGpuMesh g_nb_mesh[MAX_NEIGHBORS];
+static FbwGpuMesh g_inw_mesh[MAX_INWARD_SLOTS];
+static FbwGpuMesh g_l1_inw_mesh[MAX_L1_INWARD_SLOTS];
 
 // Uniform locations
 static GLint g_u_sky_top = -1, g_u_sky_bot = -1, g_u_sky_star = -1, g_u_sky_time = -1;
@@ -279,6 +331,460 @@ static FbwLight g_lights[MAX_LIGHTS];
 static int g_light_cnt = 0;
 static int g_chunk_grid = 0;
 static int g_dark_caves = 1;
+static int g_active_chunk_dirty = 0;
+
+// ---------------------------------------------------------------------------
+// Debug statistics / timing counters (observability only; never affects render)
+// ---------------------------------------------------------------------------
+enum {
+    FBW_PASS_SKY = 0,
+    FBW_PASS_MACRO3_FAR = 1,
+    FBW_PASS_MACRO3_NEAR = 2,
+    FBW_PASS_MACRO2_FAR = 3,
+    FBW_PASS_MACRO2_NEAR = 4,
+    FBW_PASS_L1_FAR = 5,
+    FBW_PASS_L1_NEAR = 6,
+    FBW_PASS_L0_FAR = 7,
+    FBW_PASS_L0_NEAR = 8,
+    FBW_PASS_DYN = 9,
+    FBW_PASS_COUNT = 10
+};
+
+static struct {
+    int depth_bits;
+    int shader_highp;
+    int frame_index;
+    int draw_calls;
+    int draw_vertices;
+    int draw_triangles;
+    int draw_elements_calls;
+    int upload_bytes;
+    int upload_calls;
+    int buffer_data_calls;
+    int buffer_subdata_calls;
+    int pass_calls[FBW_PASS_COUNT];
+    int pass_vertices[FBW_PASS_COUNT];
+    int t_rebuild_us;
+    int t_dynamic_us;
+    int t_upload_us;
+    int t_render_us;
+    int lifetime_frames;
+    int t_render_max_us;
+    long long t_render_total_us;
+    int mesh_builds;
+    int mesh_verts_emitted;
+    int mesh_quads_emitted;
+    int gl_buffer_data_total;
+    int gl_buffer_subdata_total;
+    int upload_bytes_total;
+    int slab_bytes_used;
+    int slab_bytes_total;
+    int slabs;
+    int index_mode;
+} g_stats;
+
+static inline long long fbw_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000000LL + (long long)(ts.tv_nsec / 1000L);
+}
+
+static void stat_reset_frame(void) {
+    g_stats.frame_index = (int)g_frame_seq;
+    g_stats.draw_calls = 0;
+    g_stats.draw_vertices = 0;
+    g_stats.draw_triangles = 0;
+    g_stats.draw_elements_calls = 0;
+    g_stats.upload_bytes = 0;
+    g_stats.upload_calls = 0;
+    g_stats.buffer_data_calls = 0;
+    g_stats.buffer_subdata_calls = 0;
+    g_stats.t_rebuild_us = 0;
+    g_stats.t_dynamic_us = 0;
+    g_stats.t_upload_us = 0;
+    g_stats.t_render_us = 0;
+    for (int i = 0; i < FBW_PASS_COUNT; i++) {
+        g_stats.pass_calls[i] = 0;
+        g_stats.pass_vertices[i] = 0;
+    }
+}
+
+static void stat_upload_bytes(int bytes) {
+    if (bytes <= 0) return;
+    g_stats.upload_bytes += bytes;
+    g_stats.upload_bytes_total += bytes;
+    g_stats.upload_calls++;
+}
+
+static void stat_buffer_data(int bytes) {
+    stat_upload_bytes(bytes);
+    g_stats.buffer_data_calls++;
+    g_stats.gl_buffer_data_total++;
+}
+
+static void stat_buffer_subdata(int bytes) {
+    stat_upload_bytes(bytes);
+    g_stats.buffer_subdata_calls++;
+    g_stats.gl_buffer_subdata_total++;
+}
+
+static void stat_draw_arrays(int pass, int verts) {
+    if (verts <= 0) return;
+    if (pass < 0 || pass >= FBW_PASS_COUNT) pass = FBW_PASS_L0_NEAR;
+    g_stats.draw_calls++;
+    g_stats.draw_vertices += verts;
+    g_stats.draw_triangles += verts / 3;
+    g_stats.pass_calls[pass]++;
+    g_stats.pass_vertices[pass] += verts;
+}
+
+static void stat_draw_elements(int pass, int indices) {
+    if (indices <= 0) return;
+    if (pass < 0 || pass >= FBW_PASS_COUNT) pass = FBW_PASS_L0_NEAR;
+    g_stats.draw_calls++;
+    g_stats.draw_elements_calls++;
+    g_stats.draw_vertices += indices;
+    g_stats.draw_triangles += indices / 3;
+    g_stats.pass_calls[pass]++;
+    g_stats.pass_vertices[pass] += indices;
+}
+
+static void stat_mesh_built(int verts) {
+    g_stats.mesh_builds++;
+    g_stats.mesh_verts_emitted += verts;
+    g_stats.mesh_quads_emitted += verts / 6;
+}
+
+// GPU upload helpers: single place that touches GL buffer storage, measures
+// upload time and records byte/call counters.
+static void fbw_upload_data_target(GLenum target, GLuint buf, const void *data,
+                                   int bytes, GLenum usage) {
+    if (bytes <= 0) return;
+    long long t0 = fbw_now_us();
+    glBindBuffer(target, buf);
+    glBufferData(target, (GLsizeiptr)bytes, data, usage);
+    long long t1 = fbw_now_us();
+    g_stats.t_upload_us += (int)(t1 - t0);
+    g_stats.upload_bytes += bytes;
+    g_stats.upload_bytes_total += bytes;
+    g_stats.upload_calls++;
+    g_stats.buffer_data_calls++;
+    g_stats.gl_buffer_data_total++;
+}
+
+static void fbw_upload_subdata_target(GLenum target, GLuint buf, int offset,
+                                      const void *data, int bytes) {
+    if (bytes <= 0) return;
+    long long t0 = fbw_now_us();
+    glBindBuffer(target, buf);
+    glBufferSubData(target, (GLintptr)offset, (GLsizeiptr)bytes, data);
+    long long t1 = fbw_now_us();
+    g_stats.t_upload_us += (int)(t1 - t0);
+    g_stats.upload_bytes += bytes;
+    g_stats.upload_bytes_total += bytes;
+    g_stats.upload_calls++;
+    g_stats.buffer_subdata_calls++;
+    g_stats.gl_buffer_subdata_total++;
+}
+
+static void fbw_upload_alloc_target(GLenum target, GLuint buf, int bytes, GLenum usage) {
+    if (bytes <= 0) return;
+    long long t0 = fbw_now_us();
+    glBindBuffer(target, buf);
+    glBufferData(target, (GLsizeiptr)bytes, NULL, usage);
+    long long t1 = fbw_now_us();
+    g_stats.t_upload_us += (int)(t1 - t0);
+    g_stats.upload_bytes += bytes;
+    g_stats.upload_bytes_total += bytes;
+    g_stats.upload_calls++;
+    g_stats.buffer_data_calls++;
+    g_stats.gl_buffer_data_total++;
+}
+
+static void fbw_upload_data(GLuint vbo, const void *data, int bytes, GLenum usage) {
+    fbw_upload_data_target(GL_ARRAY_BUFFER, vbo, data, bytes, usage);
+}
+
+static void fbw_upload_subdata(GLuint vbo, int offset, const void *data, int bytes) {
+    fbw_upload_subdata_target(GL_ARRAY_BUFFER, vbo, offset, data, bytes);
+}
+
+static void fbw_upload_alloc(GLuint vbo, int bytes, GLenum usage) {
+    fbw_upload_alloc_target(GL_ARRAY_BUFFER, vbo, bytes, usage);
+}
+
+// ---------------------------------------------------------------------------
+// Indexed mesh slab arena (Phase 1/2 foundation)
+//
+// All indexed meshes share a few growable VBO/IBO slab pairs. Allocation is
+// in fixed-size "quads" (4 FbwVert vertices + 6 uint16 indices per merged
+// quad), so both VBO and IBO slices can be tracked in one free list per slab.
+// Replaced slices enter a deferred retire queue and are only reused after a
+// frame watermark, avoiding per-rebuild glBufferData and use-after-retire.
+// ---------------------------------------------------------------------------
+typedef struct FbwFreeRange {
+    int start;
+    int count;
+    struct FbwFreeRange *next;
+} FbwFreeRange;
+
+typedef struct {
+    GLuint buf;
+    int cap_quads;
+    FbwFreeRange *free_list;
+} FbwSlab;
+
+typedef struct {
+    int slab;
+    int start;
+    int count;
+    int release_frame;
+} FbwRetireEntry;
+
+static FbwSlab g_slabs[FBW_MAX_SLABS];
+static int g_slab_cnt = 0;
+static int g_slab_quads_used = 0;
+static int g_slab_quads_total = 0;
+static FbwRetireEntry *g_retire = NULL;
+static int g_retire_cnt = 0;
+static int g_retire_cap = 0;
+
+static uint8_t *g_idx_utmp = NULL;
+static int g_idx_utmp_cap = 0;
+static FbwIdx *g_idx_pattern = NULL;
+
+static int ensure_idx_pattern(void) {
+    if (g_idx_pattern) return 1;
+    size_t n = (size_t)FBW_SECTION_MAX_QUADS * 6;
+    g_idx_pattern = (FbwIdx *)malloc(n * sizeof(FbwIdx));
+    if (!g_idx_pattern) return 0;
+    for (int q = 0; q < FBW_SECTION_MAX_QUADS; q++) {
+        FbwIdx base = (FbwIdx)(q * 4);
+        FbwIdx *d = g_idx_pattern + (size_t)q * 6;
+        d[0] = (FbwIdx)(base + 0);
+        d[1] = (FbwIdx)(base + 1);
+        d[2] = (FbwIdx)(base + 2);
+        d[3] = (FbwIdx)(base + 0);
+        d[4] = (FbwIdx)(base + 2);
+        d[5] = (FbwIdx)(base + 3);
+    }
+    return 1;
+}
+
+static void slab_free_range(int slab, int start, int count) {
+    if (slab < 0 || slab >= g_slab_cnt || count <= 0) return;
+    FbwSlab *s = &g_slabs[slab];
+    g_slab_quads_used -= count;
+    if (g_slab_quads_used < 0) g_slab_quads_used = 0;
+    FbwFreeRange *prev = NULL;
+    FbwFreeRange *cur = s->free_list;
+    while (cur && cur->start < start) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (prev && prev->start + prev->count == start) {
+        prev->count += count;
+        if (cur && prev->start + prev->count == cur->start) {
+            prev->count += cur->count;
+            prev->next = cur->next;
+            free(cur);
+        }
+        return;
+    }
+    if (cur && start + count == cur->start) {
+        cur->start = start;
+        cur->count += count;
+        return;
+    }
+    FbwFreeRange *n = (FbwFreeRange *)malloc(sizeof(FbwFreeRange));
+    if (!n) return;
+    n->start = start;
+    n->count = count;
+    n->next = cur;
+    if (prev) prev->next = n;
+    else s->free_list = n;
+}
+
+static int slab_alloc_range(int quads, int *out_slab, int *out_start) {
+    if (quads <= 0 || quads > FBW_SLAB_QUADS) return 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            if (g_slab_cnt >= FBW_MAX_SLABS) return 0;
+            FbwSlab *ns = &g_slabs[g_slab_cnt];
+            memset(ns, 0, sizeof(*ns));
+            glGenBuffers(1, &ns->buf);
+            if (!ns->buf) return 0;
+            ns->cap_quads = FBW_SLAB_QUADS;
+            fbw_upload_alloc_target(GL_ARRAY_BUFFER, ns->buf,
+                                    FBW_SLAB_QUADS * FBW_BYTES_PER_QUAD,
+                                    GL_DYNAMIC_DRAW);
+            g_bound_vbo = 0;
+            g_bound_vbo_off = -1;
+            g_bound_ibo = 0;
+            FbwFreeRange *all = (FbwFreeRange *)malloc(sizeof(FbwFreeRange));
+            if (!all) return 0;
+            all->start = 0;
+            all->count = FBW_SLAB_QUADS;
+            all->next = NULL;
+            ns->free_list = all;
+            g_slab_cnt++;
+            g_slab_quads_total += FBW_SLAB_QUADS;
+        }
+        for (int si = 0; si < g_slab_cnt; si++) {
+            FbwSlab *s = &g_slabs[si];
+            for (FbwFreeRange *r = s->free_list; r; r = r->next) {
+                if (r->count < quads) continue;
+                *out_slab = si;
+                *out_start = r->start;
+                if (r->count == quads) {
+                    // Remove the consumed free node.
+                    FbwFreeRange *prev = NULL;
+                    for (FbwFreeRange *c = s->free_list; c; c = c->next) {
+                        if (c == r) {
+                            if (prev) prev->next = c->next;
+                            else s->free_list = c->next;
+                            break;
+                        }
+                        prev = c;
+                    }
+                    free(r);
+                } else {
+                    r->start += quads;
+                    r->count -= quads;
+                }
+                g_slab_quads_used += quads;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void slab_release_deferred(int slab, int start, int count) {
+    if (count <= 0 || slab < 0 || slab >= g_slab_cnt) return;
+    if (g_retire_cnt >= g_retire_cap) {
+        int nc = g_retire_cap ? g_retire_cap * 2 : 64;
+        FbwRetireEntry *nr = (FbwRetireEntry *)realloc(g_retire, (size_t)nc * sizeof(FbwRetireEntry));
+        if (!nr) return; // worst case slice stays allocated; never corrupt live data
+        g_retire = nr;
+        g_retire_cap = nc;
+    }
+    FbwRetireEntry *e = &g_retire[g_retire_cnt++];
+    e->slab = slab;
+    e->start = start;
+    e->count = count;
+    e->release_frame = (int)g_frame_seq + 2;
+}
+
+static void slab_process_retire(void) {
+    int i = 0;
+    while (i < g_retire_cnt) {
+        FbwRetireEntry *e = &g_retire[i];
+        if (e->release_frame <= (int)g_frame_seq) {
+            slab_free_range(e->slab, e->start, e->count);
+            g_retire[i] = g_retire[--g_retire_cnt];
+        } else {
+            i++;
+        }
+    }
+}
+
+static void mesh_clear_retired(FbwGpuMesh *m) {
+    if (m->indexed) {
+        for (int i = 0; i < m->section_count; i++) {
+            slab_release_deferred(m->sections[i].slab, m->sections[i].quad_start,
+                                  m->sections[i].quad_count);
+        }
+    }
+    memset(m, 0, sizeof(*m));
+}
+
+static int ensure_idxtmp(int quads) {
+    int nb = quads * FBW_BYTES_PER_QUAD;
+    if (nb > g_idx_utmp_cap) {
+        uint8_t *np = (uint8_t *)realloc(g_idx_utmp, (size_t)nb);
+        if (!np) return 0;
+        g_idx_utmp = np;
+        g_idx_utmp_cap = nb;
+    }
+    return ensure_idx_pattern();
+}
+
+// Convert sequential 6-vertex unindexed quads into 4 vertices per quad.
+// All emitters use one of [a,b,c,a,c,d] or [b,c,d,b,d,a], so the unique
+// vertices in first-appearance order are always s[0],s[1],s[2],s[5] and the
+// shared index pattern is (base+0,1,2,0,2,3). Triangle order/winding is
+// preserved exactly.
+static int convert_quads_indexed(const FbwVert *src, int quad_start, int quad_count,
+                                 FbwVert *vout) {
+    for (int q = 0; q < quad_count; q++) {
+        const FbwVert *s = src + (size_t)(quad_start + q) * 6;
+        FbwVert *dv = vout + (size_t)q * 4;
+        dv[0] = s[0];
+        dv[1] = s[1];
+        dv[2] = s[2];
+        dv[3] = s[5];
+    }
+    return 1;
+}
+
+// Publish a new indexed GPU mesh into slab storage. The old mesh is retired
+// only after the complete replacement has uploaded successfully.
+static int upload_indexed_mesh(FbwGpuMesh *dst, const FbwVert *src, int src_vert_cnt) {
+#ifdef FBW_FORCE_LEGACY_MESH
+    (void)dst; (void)src; (void)src_vert_cnt;
+    return 0;
+#endif
+    if (src_vert_cnt <= 0) {
+        mesh_clear_retired(dst);
+        return 1;
+    }
+    if (!g_gl_ready || !src || (src_vert_cnt % 6) != 0) return 0;
+    int quads = src_vert_cnt / 6;
+    int nsec = (quads + FBW_SECTION_MAX_QUADS - 1) / FBW_SECTION_MAX_QUADS;
+    if (nsec <= 0 || nsec > FBW_MESH_MAX_SECTIONS) return 0;
+
+    FbwGpuMesh nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.indexed = 1;
+    nm.section_count = nsec;
+    nm.total_quads = quads;
+
+    int made = 0;
+    for (int sec = 0; sec < nsec; sec++) {
+        int qstart = sec * FBW_SECTION_MAX_QUADS;
+        int qcount = quads - qstart;
+        if (qcount > FBW_SECTION_MAX_QUADS) qcount = FBW_SECTION_MAX_QUADS;
+        int slab = -1, start = -1;
+        if (!slab_alloc_range(qcount, &slab, &start) ||
+            !ensure_idxtmp(qcount) ||
+            !convert_quads_indexed(src, qstart, qcount, (FbwVert *)g_idx_utmp)) {
+            for (int k = 0; k < made; k++) {
+                slab_free_range(nm.sections[k].slab, nm.sections[k].quad_start,
+                                nm.sections[k].quad_count);
+            }
+            return 0;
+        }
+        nm.sections[sec].slab = slab;
+        nm.sections[sec].quad_start = start;
+        nm.sections[sec].quad_count = qcount;
+        made++;
+        FbwSlab *sl = &g_slabs[slab];
+        memcpy(g_idx_utmp + qcount * FBW_VERT_BYTES_PER_QUAD, g_idx_pattern,
+               (size_t)qcount * 6 * sizeof(FbwIdx));
+        fbw_upload_subdata_target(GL_ARRAY_BUFFER, sl->buf,
+                                  start * FBW_BYTES_PER_QUAD,
+                                  g_idx_utmp,
+                                  qcount * FBW_BYTES_PER_QUAD);
+    }
+
+    mesh_clear_retired(dst);
+    *dst = nm;
+    g_bound_vbo = 0;
+    g_bound_vbo_off = -1;
+    g_bound_ibo = 0;
+    return 1;
+}
 
 // Strictly GLSL ES 1.00 compatible for rawdrawandroid's ES 2.0 EGL context
 static const char *SKY_VS =
@@ -295,6 +801,9 @@ static const char *SKY_FS =
     "#else\n"
     "precision mediump float;\n"
     "#endif\n"
+    "#ifndef FBW_HP\n"
+    "#define FBW_HP mediump\n"
+    "#endif\n"
     "varying mediump vec2 v_ndc;\n"
     "uniform vec3 u_top;\n"
     "uniform vec3 u_bot;\n"
@@ -306,49 +815,49 @@ static const char *SKY_FS =
     "uniform float u_aspect;\n"
     "uniform vec3 u_sundir;\n"
     "uniform vec3 u_suncol;\n"
-    "float hash31(vec3 p) {\n"
+    "FBW_HP float hash31(FBW_HP vec3 p) {\n"
     "  p = fract(p * vec3(123.34, 456.21, 789.18));\n"
     "  p += dot(p, p.yzx + 45.32);\n"
     "  return fract((p.x + p.y) * p.z);\n"
     "}\n"
     "void main() {\n"
-    "  vec3 dir = normalize(u_fwd + v_ndc.x * u_aspect * 0.74 * u_right + v_ndc.y * 0.74 * u_up);\n"
-    "  float h_band = clamp(dir.y * 0.78 + 0.36, 0.0, 1.0);\n"
+    "  FBW_HP vec3 dir = normalize(u_fwd + v_ndc.x * u_aspect * 0.74 * u_right + v_ndc.y * 0.74 * u_up);\n"
+    "  FBW_HP float h_band = clamp(dir.y * 0.78 + 0.36, 0.0, 1.0);\n"
     "  vec3 col = mix(u_bot, u_top, h_band * (0.85 + 0.15 * h_band));\n"
-    "  float horizon_glow = exp(-abs(dir.y) * 4.5) * 0.25;\n"
+    "  FBW_HP float horizon_glow = exp(-abs(dir.y) * 4.5) * 0.25;\n"
     "  col += u_bot * horizon_glow;\n"
-    "  float sdot = max(dot(dir, u_sundir), 0.0);\n"
-    "  float sdot2 = sdot * sdot;\n"
-    "  float sdot4 = sdot2 * sdot2;\n"
-    "  float sdot16 = sdot4 * sdot4 * sdot4 * sdot4;\n"
+    "  FBW_HP float sdot = max(dot(dir, u_sundir), 0.0);\n"
+    "  FBW_HP float sdot2 = sdot * sdot;\n"
+    "  FBW_HP float sdot4 = sdot2 * sdot2;\n"
+    "  FBW_HP float sdot16 = sdot4 * sdot4 * sdot4 * sdot4;\n"
     "  col += u_suncol * (sdot4 * 0.22 + sdot16 * 0.42);\n"
-    "  float disc = smoothstep(0.9972, 0.9988, sdot);\n"
+    "  FBW_HP float disc = smoothstep(0.9972, 0.9988, sdot);\n"
     "  col = mix(col, mix(u_suncol, vec3(1.0), 0.55), disc);\n"
     "  if (u_star > 0.5) {\n"
-    "    vec3 sp = dir * 84.0;\n"
-    "    vec3 cell = floor(sp);\n"
-    "    vec3 fcell = fract(sp) - 0.5;\n"
-    "    float h = hash31(cell);\n"
+    "    FBW_HP vec3 sp = dir * 84.0;\n"
+    "    FBW_HP vec3 cell = floor(sp);\n"
+    "    FBW_HP vec3 fcell = fract(sp) - 0.5;\n"
+    "    FBW_HP float h = hash31(cell);\n"
     "    if (h > 0.986) {\n"
-    "      float r2 = dot(fcell, fcell);\n"
-    "      float pt = smoothstep(0.22, 0.02, r2);\n"
-    "      float tw = 0.68 + 0.32 * sin(u_time * 3.0 + h * 90.0);\n"
+    "      FBW_HP float r2 = dot(fcell, fcell);\n"
+    "      FBW_HP float pt = smoothstep(0.22, 0.02, r2);\n"
+    "      FBW_HP float tw = 0.68 + 0.32 * sin(u_time * 3.0 + h * 90.0);\n"
     "      vec3 scol = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.90, 0.70), fract(h * 37.0));\n"
     "      col += scol * pt * tw * u_star;\n"
     "    }\n"
-    "    float neb1 = hash31(floor(dir * 4.5));\n"
-    "    float neb2 = hash31(floor(dir * 9.0 + vec3(2.3, 1.1, 4.7)));\n"
+    "    FBW_HP float neb1 = hash31(floor(dir * 4.5));\n"
+    "    FBW_HP float neb2 = hash31(floor(dir * 9.0 + vec3(2.3, 1.1, 4.7)));\n"
     "    col += vec3(0.09, 0.04, 0.16) * smoothstep(0.55, 0.98, neb1) * u_star;\n"
     "    col += vec3(0.03, 0.10, 0.16) * smoothstep(0.65, 0.98, neb2) * u_star;\n"
     "  } else if (dir.y > 0.01) {\n"
-    "    vec2 c_uv = dir.xz / max(dir.y + 0.32, 0.32) * 1.25 + vec2(u_time * 0.012, u_time * 0.004);\n"
-    "    vec2 c_cell = floor(c_uv * 2.2);\n"
-    "    vec2 c_fr = fract(c_uv * 2.2) - 0.5;\n"
-    "    float cn = hash31(vec3(c_cell, 1.0));\n"
-    "    float cn2 = hash31(vec3(floor(c_uv * 4.4), 3.0));\n"
-    "    float cshape = smoothstep(0.70, 0.95, cn) * (1.0 - smoothstep(0.25, 0.65, length(c_fr)));\n"
-    "    float wispy = smoothstep(0.62, 0.92, cn2) * 0.35;\n"
-    "    float cloud = clamp(cshape + wispy * step(0.55, cn), 0.0, 1.0);\n"
+    "    FBW_HP vec2 c_uv = dir.xz / max(dir.y + 0.32, 0.32) * 1.25 + vec2(u_time * 0.012, u_time * 0.004);\n"
+    "    FBW_HP vec2 c_cell = floor(c_uv * 2.2);\n"
+    "    FBW_HP vec2 c_fr = fract(c_uv * 2.2) - 0.5;\n"
+    "    FBW_HP float cn = hash31(vec3(c_cell, 1.0));\n"
+    "    FBW_HP float cn2 = hash31(vec3(floor(c_uv * 4.4), 3.0));\n"
+    "    FBW_HP float cshape = smoothstep(0.70, 0.95, cn) * (1.0 - smoothstep(0.25, 0.65, length(c_fr)));\n"
+    "    FBW_HP float wispy = smoothstep(0.62, 0.92, cn2) * 0.35;\n"
+    "    FBW_HP float cloud = clamp(cshape + wispy * step(0.55, cn), 0.0, 1.0);\n"
     "    vec3 c_lit = mix(vec3(0.92, 0.96, 1.0), u_suncol, 0.25 + 0.35 * sdot2);\n"
     "    col = mix(col, c_lit, cloud * 0.34 * smoothstep(0.01, 0.26, dir.y));\n"
     "  }\n"
@@ -360,12 +869,11 @@ static const char *WORLD_VS =
     "attribute vec4 a_meta;\n"
     "attribute vec4 a_col;\n"
     "uniform mat4 u_mvp;\n"
-    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
-    "varying highp vec3 v_pos;\n"
-    "#else\n"
-    "varying mediump vec3 v_pos;\n"
+    "#ifndef FBW_HP\n"
+    "#define FBW_HP mediump\n"
     "#endif\n"
-    "varying mediump vec4 v_meta;\n"
+    "varying FBW_HP vec3 v_pos;\n"
+    "varying FBW_HP vec4 v_meta;\n"
     "varying lowp vec4 v_col;\n"
     "void main() {\n"
     "  v_pos = a_pos;\n"
@@ -376,61 +884,63 @@ static const char *WORLD_VS =
     "}\n";
 
 // Optimized GLSL ES 1.00 fragment shader:
-// - mediump shading ALU for high mobile GPU throughput; highp only for world position/distance
+// - mediump shading ALU for high mobile GPU throughput; FBW_HP (highp when
+//   available, mediump fallback) for position, decode, UV/hash and lighting math
 // - Precomputed u_anim = vec4(time_s, sin(3t), sin(4t), cos(2t)) (zero per-pixel sin()!)
 // - Decodes face_id (0..5) from v_meta.w -> true 3D normal N for sun wrap, specular glint & top/side grass/wood
 static const char *WORLD_FS =
     "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
     "precision highp float;\n"
-    "varying highp vec3 v_pos;\n"
-    "uniform highp vec3 u_cam;\n"
     "#else\n"
     "precision mediump float;\n"
-    "varying mediump vec3 v_pos;\n"
-    "uniform mediump vec3 u_cam;\n"
     "#endif\n"
-    "varying mediump vec4 v_meta;\n"
+    "#ifndef FBW_HP\n"
+    "#define FBW_HP mediump\n"
+    "#endif\n"
+    "varying FBW_HP vec3 v_pos;\n"
+    "varying FBW_HP vec4 v_meta;\n"
     "varying lowp vec4 v_col;\n"
+    "uniform FBW_HP vec3 u_cam;\n"
     "uniform mediump vec3 u_fog_col;\n"
-    "uniform highp vec2 u_fog_params;\n"
+    "uniform FBW_HP vec2 u_fog_params;\n"
     "uniform mediump float u_fog_max;\n"
     "uniform mediump vec4 u_anim;\n"
     "uniform mediump vec4 u_flash;\n"
     "uniform mediump vec3 u_sundir;\n"
     "uniform mediump vec3 u_suncol;\n"
-    "uniform highp vec4 u_light_pos[6];\n"
+    "uniform FBW_HP vec4 u_light_pos[6];\n"
     "uniform mediump vec4 u_light_col[6];\n"
     "uniform mediump float u_ambient;\n"
     "uniform mediump float u_grid_on;\n"
-    "mediump float h21(mediump vec2 p) {\n"
+    "FBW_HP float h21(FBW_HP vec2 p) {\n"
     "  p = fract(p * vec2(234.34, 435.345));\n"
     "  p += dot(p, p + 34.23);\n"
     "  return fract(p.x * p.y);\n"
     "}\n"
     "void main() {\n"
-    "  mediump vec2 uv = vec2(v_meta.x <= 1.0005 ? v_meta.x : fract(v_meta.x), v_meta.y <= 1.0005 ? v_meta.y : fract(v_meta.y));\n"
-    "  mediump float light = v_meta.z;\n"
-    "  mediump float raw_style = v_meta.w;\n"
-    "  mediump float face_id = floor(raw_style / 64.0);\n"
-    "  mediump float rem = raw_style - face_id * 64.0;\n"
-    "  mediump float tier = floor(rem / 16.0);\n"
-    "  mediump float style = rem - tier * 16.0;\n"
+    "  FBW_HP vec2 uv = vec2(v_meta.x <= 1.0005 ? v_meta.x : fract(v_meta.x), v_meta.y <= 1.0005 ? v_meta.y : fract(v_meta.y));\n"
+    "  FBW_HP float light = v_meta.z;\n"
+    "  FBW_HP float raw_style = v_meta.w;\n"
+    "  FBW_HP float face_id = floor(raw_style / 64.0);\n"
+    "  FBW_HP float rem = raw_style - face_id * 64.0;\n"
+    "  FBW_HP float tier = floor(rem / 16.0);\n"
+    "  FBW_HP float style = rem - tier * 16.0;\n"
     "  mediump vec3 N = vec3(0.0, 1.0, 0.0);\n"
     "  if (face_id > 4.5) N = vec3(0.0, 0.0, -1.0);\n"
     "  else if (face_id > 3.5) N = vec3(0.0, 0.0, 1.0);\n"
     "  else if (face_id > 2.5) N = vec3(-1.0, 0.0, 0.0);\n"
     "  else if (face_id > 1.5) N = vec3(1.0, 0.0, 0.0);\n"
     "  else if (face_id > 0.5) N = vec3(0.0, -1.0, 0.0);\n"
-    "  highp vec3 delta = v_pos - u_cam;\n"
-    "  highp float dist = length(delta);\n"
+    "  FBW_HP vec3 delta = v_pos - u_cam;\n"
+    "  FBW_HP float dist = length(delta);\n"
     "  mediump vec3 V = vec3(delta / max(dist, 0.001));\n"
     "  mediump float aa = 1.0 - smoothstep(14.0, 52.0, dist);\n"
     "  mediump vec3 base = v_col.rgb;\n"
-    "  mediump vec2 puv = fract(uv * 16.0);\n"
-    "  mediump float cell_n = h21(floor(uv * 8.0));\n"
-    "  mediump float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));\n"
-    "  mediump float d_cen = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;\n"
-    "  mediump float outline_w = (tier > 1.5) ? 0.022 : ((tier > 0.5) ? 0.032 : 0.045);\n"
+    "  FBW_HP vec2 puv = fract(uv * 16.0);\n"
+    "  FBW_HP float cell_n = h21(floor(uv * 8.0));\n"
+    "  FBW_HP float e = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));\n"
+    "  FBW_HP float d_cen = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;\n"
+    "  FBW_HP float outline_w = (tier > 1.5) ? 0.022 : ((tier > 0.5) ? 0.032 : 0.045);\n"
     "  mediump float spec_pow = 0.0;\n"
     "  mediump float rim_amt = 0.0;\n"
     "  if (style < 0.5) {\n"
@@ -440,7 +950,7 @@ static const char *WORLD_FS =
     "    if (e < outline_w) base *= bev;\n"
     "    else if (e < outline_w + 0.045) base = mix(base, vec3(1.0), 0.18 * aa);\n"
     "  } else if (style < 1.5) {\n"
-    "    mediump float diag = min(abs(uv.x - uv.y), abs(uv.x + uv.y - 1.0));\n"
+    "    FBW_HP float diag = min(abs(uv.x - uv.y), abs(uv.x + uv.y - 1.0));\n"
     "    if (e < 0.055) {\n"
     "      base = vec3(0.05, 0.06, 0.09);\n"
     "    } else if (d_cen > 0.64 || (d_cen > 0.24 && d_cen < 0.36) || diag < 0.045) {\n"
@@ -455,7 +965,7 @@ static const char *WORLD_FS =
     "    rim_amt = 0.22;\n"
     "  } else if (style < 2.5) {\n"
     "    mediump float pulse = 0.90 + 0.12 * u_anim.z;\n"
-    "    mediump float cross_bar = max(step(abs(uv.x - 0.5), 0.11) * step(abs(uv.y - 0.5), 0.28),\n"
+    "    FBW_HP float cross_bar = max(step(abs(uv.x - 0.5), 0.11) * step(abs(uv.y - 0.5), 0.28),\n"
     "                                  step(abs(uv.y - 0.5), 0.11) * step(abs(uv.x - 0.5), 0.28));\n"
     "    if (e < 0.065) base = vec3(0.06, 0.08, 0.12);\n"
     "    else if (e < 0.11) base = mix(base, vec3(1.0), 0.44);\n"
@@ -465,7 +975,7 @@ static const char *WORLD_FS =
     "    light = max(light, 0.98);\n"
     "    spec_pow = 0.35;\n"
     "  } else if (style < 3.5) {\n"
-    "    mediump float sheen = smoothstep(0.56, 0.98, fract(uv.x * 0.75 + uv.y * 0.85));\n"
+    "    FBW_HP float sheen = smoothstep(0.56, 0.98, fract(uv.x * 0.75 + uv.y * 0.85));\n"
     "    base = mix(base, vec3(0.95, 0.99, 1.0), sheen * 0.52);\n"
     "    if (e < outline_w) base *= mix(0.85, 0.42, aa);\n"
     "    spec_pow = 0.72;\n"
@@ -473,8 +983,8 @@ static const char *WORLD_FS =
     "  } else if (style < 4.5) {\n"
     "    if (abs(N.y) < 0.5 && uv.y < 0.74) {\n"
     "      // Grass side earth with lush overhanging grass lip at top\n"
-    "      mediump vec3 dirt = vec3(0.47, 0.32, 0.20) * (0.86 + 0.22 * cell_n);\n"
-    "      mediump float lip = smoothstep(0.68, 0.76, uv.y + 0.06 * (cell_n - 0.5));\n"
+    "      FBW_HP vec3 dirt = vec3(0.47, 0.32, 0.20) * (0.86 + 0.22 * cell_n);\n"
+    "      FBW_HP float lip = smoothstep(0.68, 0.76, uv.y + 0.06 * (cell_n - 0.5));\n"
     "      base = mix(dirt, base * (0.90 + 0.20 * cell_n), lip);\n"
     "    } else {\n"
     "      base *= (0.86 + 0.26 * cell_n);\n"
@@ -483,39 +993,39 @@ static const char *WORLD_FS =
     "    if (e < outline_w) base *= mix(0.85, 0.34, aa);\n"
     "  } else if (style < 5.5) {\n"
     "    if (abs(N.y) > 0.5) {\n"
-    "      mediump float ring = 0.85 + 0.20 * sin(d_cen * 18.0);\n"
+    "      FBW_HP float ring = 0.85 + 0.20 * sin(d_cen * 18.0);\n"
     "      base = mix(base, base * 1.28, 0.25) * ring;\n"
     "    } else {\n"
-    "      mediump float bark = 0.84 + 0.20 * sin(uv.x * 24.0 + cell_n * 3.1);\n"
+    "      FBW_HP float bark = 0.84 + 0.20 * sin(uv.x * 24.0 + cell_n * 3.1);\n"
     "      base *= bark;\n"
     "    }\n"
     "    if (e < outline_w) base *= mix(0.85, 0.30, aa);\n"
     "  } else if (style < 6.5) {\n"
-    "    mediump float trace = step(0.84, max(puv.x, puv.y));\n"
-    "    mediump float center_sq = step(d_cen, 0.30);\n"
+    "    FBW_HP float trace = step(0.84, max(puv.x, puv.y));\n"
+    "    FBW_HP float center_sq = step(d_cen, 0.30);\n"
     "    if (e < 0.055) base *= mix(0.85, 0.28, aa);\n"
     "    else if (center_sq > 0.5 && base.r > 0.85 && base.g > 0.85) base = vec3(1.0, 0.88, 0.28);\n"
     "    else if (trace > 0.5) base *= 1.20;\n"
     "    else base *= (0.90 + 0.12 * cell_n);\n"
     "    rim_amt = 0.14;\n"
     "  } else if (style < 7.5) {\n"
-    "    mediump float strata = 0.90 + 0.16 * sin(uv.y * 18.0 + sin(uv.x * 6.0));\n"
+    "    FBW_HP float strata = 0.90 + 0.16 * sin(uv.y * 18.0 + sin(uv.x * 6.0));\n"
     "    base *= strata;\n"
     "    if (e < outline_w) base *= mix(0.85, 0.32, aa);\n"
     "  } else if (style < 8.5) {\n"
-    "    mediump float fleck = step(0.76, cell_n);\n"
+    "    FBW_HP float fleck = step(0.76, cell_n);\n"
     "    if (e < 0.065) base *= mix(0.85, 0.26, aa);\n"
     "    else if (fleck > 0.5) { base = mix(base, vec3(1.0, 0.95, 0.60), 0.58); spec_pow = 0.60; }\n"
     "    else { spec_pow = 0.30; }\n"
     "  } else if (style < 9.5) {\n"
-    "    mediump float rim = smoothstep(0.50, 0.98, d_cen);\n"
+    "    FBW_HP float rim = smoothstep(0.50, 0.98, d_cen);\n"
     "    base = mix(base, vec3(1.0), rim * 0.25);\n"
     "    spec_pow = 0.55;\n"
     "    rim_amt = 0.28;\n"
     "  } else if (style < 10.5) {\n"
     "    base = vec3(0.10, 0.34, 0.92);\n"
-    "    mediump vec2 q = floor(uv * 8.0);\n"
-    "    mediump float qm = 0.0;\n"
+    "    FBW_HP vec2 q = floor(uv * 8.0);\n"
+    "    FBW_HP float qm = 0.0;\n"
     "    if (q.y == 6.0 && q.x >= 2.0 && q.x <= 5.0) qm = 1.0;\n"
     "    if (q.y == 5.0 && (q.x == 2.0 || q.x == 5.0)) qm = 1.0;\n"
     "    if (q.y == 4.0 && q.x == 5.0) qm = 1.0;\n"
@@ -527,48 +1037,48 @@ static const char *WORLD_FS =
     "    light = max(light, 0.96);\n"
     "    spec_pow = 0.30;\n"
     "  } else if (style < 11.5) {\n"
-    "    mediump float stripe = step(0.5, fract((uv.x + uv.y) * 3.0));\n"
+    "    FBW_HP float stripe = step(0.5, fract((uv.x + uv.y) * 3.0));\n"
     "    base = mix(vec3(0.08, 0.09, 0.11), vec3(0.98, 0.82, 0.12), stripe);\n"
     "    if (e < 0.06) base = vec3(0.04, 0.04, 0.05);\n"
     "    light = max(light, 0.92);\n"
     "  } else if (style < 12.5) {\n"
     "    base = vec3(0.84, 0.12, 0.18);\n"
-    "    mediump float dL = length(uv - vec2(0.32, 0.5));\n"
-    "    mediump float dR = length(uv - vec2(0.68, 0.5));\n"
-    "    mediump float inf = step(abs(dL - 0.16), 0.05) + step(abs(dR - 0.16), 0.05);\n"
+    "    FBW_HP float dL = length(uv - vec2(0.32, 0.5));\n"
+    "    FBW_HP float dR = length(uv - vec2(0.68, 0.5));\n"
+    "    FBW_HP float inf = step(abs(dL - 0.16), 0.05) + step(abs(dR - 0.16), 0.05);\n"
     "    if (e < 0.06) base = vec3(0.14, 0.03, 0.05);\n"
     "    else if (inf > 0.5) base = vec3(1.0);\n"
     "    light = max(light, 0.95);\n"
     "  } else if (style < 13.5) {\n"
-    "    mediump vec2 chk = floor(uv * 4.0);\n"
-    "    mediump float parity = mod(chk.x + chk.y, 2.0);\n"
+    "    FBW_HP vec2 chk = floor(uv * 4.0);\n"
+    "    FBW_HP float parity = mod(chk.x + chk.y, 2.0);\n"
     "    base = mix(vec3(0.08, 0.52, 0.58), vec3(0.34, 0.95, 0.90), parity);\n"
     "    if (e < 0.055) base *= 0.25;\n"
     "    light = max(light, 0.92);\n"
     "    spec_pow = 0.45;\n"
     "  } else if (style < 14.5) {\n"
     "    base = vec3(0.08, 0.24, 0.34);\n"
-    "    mediump float row_bar = step(0.55, fract(uv.y * 5.0)) * step(0.14, uv.x) * step(uv.x, 0.86);\n"
+    "    FBW_HP float row_bar = step(0.55, fract(uv.y * 5.0)) * step(0.14, uv.x) * step(uv.x, 0.86);\n"
     "    if (e < 0.06) base = vec3(0.03, 0.08, 0.12);\n"
     "    else if (row_bar > 0.5) base = vec3(0.32, 0.96, 1.0);\n"
     "    light = max(light, 0.98);\n"
     "  } else {\n"
     "    if (base.r > 0.75 && base.b < 0.35) {\n"
-    "      mediump float boil = 0.5 + 0.5 * sin(uv.x * 12.0 + u_anim.x * 3.0) * cos(uv.y * 12.0 - u_anim.x * 2.5);\n"
+    "      FBW_HP float boil = 0.5 + 0.5 * sin(uv.x * 12.0 + u_anim.x * 3.0) * cos(uv.y * 12.0 - u_anim.x * 2.5);\n"
     "      base = mix(vec3(0.95, 0.34, 0.05), vec3(1.0, 0.94, 0.52), boil);\n"
     "      light = 1.05;\n"
     "    } else {\n"
-    "      mediump vec2 gp = abs(fract(uv * 4.0) - 0.5);\n"
-    "      mediump float gline = step(0.42, max(gp.x, gp.y));\n"
+    "      FBW_HP vec2 gp = abs(fract(uv * 4.0) - 0.5);\n"
+    "      FBW_HP float gline = step(0.42, max(gp.x, gp.y));\n"
     "      mediump vec3 edge_c = base;\n"
     "      base = mix(vec3(0.05, 0.06, 0.14), edge_c * 1.25, max(gline, step(e, 0.08)));\n"
     "      light = max(light, 0.96);\n"
     "    }\n"
     "  }\n"
     "  if (u_grid_on > 0.5 && tier < 0.5 && dist < 96.0) {\n"
-    "    mediump vec3 cf = fract(v_pos * 0.0625);\n"
-    "    mediump vec3 cg = min(cf, 1.0 - cf);\n"
-    "    mediump float gedge = 0.0;\n"
+    "    FBW_HP vec3 cf = fract(v_pos * 0.0625);\n"
+    "    FBW_HP vec3 cg = min(cf, 1.0 - cf);\n"
+    "    FBW_HP float gedge = 0.0;\n"
     "    if (abs(N.y) < 0.5) {\n"
     "      if (cg.y < 0.008) gedge = 1.0;\n"
     "      if (abs(N.x) < 0.5 && cg.x < 0.008) gedge = 1.0;\n"
@@ -584,10 +1094,10 @@ static const char *WORLD_FS =
     "  mediump vec3 p_lit = vec3(0.0);\n"
     "  if (tier < 0.5) {\n"
     "    for (int li = 0; li < 6; li++) {\n"
-    "      highp float lrad = u_light_pos[li].w;\n"
+    "      FBW_HP float lrad = u_light_pos[li].w;\n"
     "      if (lrad > 0.1) {\n"
-    "        highp vec3 ld = u_light_pos[li].xyz - v_pos;\n"
-    "        highp float ld2 = dot(ld, ld);\n"
+    "        FBW_HP vec3 ld = u_light_pos[li].xyz - v_pos;\n"
+    "        FBW_HP float ld2 = dot(ld, ld);\n"
     "        if (ld2 < lrad * lrad) {\n"
     "          mediump float att = clamp(1.0 - sqrt(ld2) / lrad, 0.0, 1.0);\n"
     "          p_lit += u_light_col[li].rgb * (att * att * u_light_col[li].a);\n"
@@ -611,7 +1121,7 @@ static const char *WORLD_FS =
     "  }\n"
     "  lit = clamp(lit, 0.0, 1.0);\n"
     "  // Sun-scattering aerial perspective fog\n"
-    "  mediump float fog_t = clamp((dist - u_fog_params.x) / max(u_fog_params.y, 1.0), 0.0, u_fog_max);\n"
+    "  FBW_HP float fog_t = clamp((dist - u_fog_params.x) / max(u_fog_params.y, 1.0), 0.0, u_fog_max);\n"
     "  mediump float s_scat = max(dot(V, u_sundir), 0.0);\n"
     "  mediump vec3 fog_tint = mix(u_fog_col, u_suncol, s_scat * s_scat * 0.35);\n"
     "  mediump vec3 out_col = mix(lit, fog_tint, fog_t);\n"
@@ -619,10 +1129,14 @@ static const char *WORLD_FS =
     "  gl_FragColor = vec4(out_col, v_col.a);\n"
     "}\n";
 
-static GLuint compile_shader(GLenum type, const char *src) {
+static GLuint compile_shader(GLenum type, const char *src, int highp_ok) {
     GLuint s = glCreateShader(type);
     if (!s) return 0;
-    glShaderSource(s, 1, &src, NULL);
+    // Inject a precision macro so vertex and fragment shaders pick the exact
+    // same varying precision on highp and fallback (mediump) GPUs.
+    const char *prefix = highp_ok ? "#define FBW_HP highp\n" : "#define FBW_HP mediump\n";
+    const char *parts[2] = { prefix, src };
+    glShaderSource(s, 2, parts, NULL);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -634,8 +1148,13 @@ static GLuint compile_shader(GLenum type, const char *src) {
 }
 
 static GLuint link_program(const char *vs_src, const char *fs_src, int bind_world_attribs) {
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+    GLint range[2] = {0, 0};
+    GLint prec = 0;
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &prec);
+    int highp_ok = (prec > 0 && range[1] > 0) ? 1 : 0;
+    g_stats.shader_highp = highp_ok;
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src, highp_ok);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src, highp_ok);
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
@@ -663,6 +1182,11 @@ static GLuint link_program(const char *vs_src, const char *fs_src, int bind_worl
 
 static void init_gl_resources(void) {
     if (g_gl_ready) return;
+    {
+        GLint dbits = 0;
+        glGetIntegerv(GL_DEPTH_BITS, &dbits);
+        g_stats.depth_bits = (int)dbits;
+    }
     g_prog_sky = link_program(SKY_VS, SKY_FS, 0);
     g_prog_world = link_program(WORLD_VS, WORLD_FS, 1);
     if (!g_prog_sky || !g_prog_world) return;
@@ -697,8 +1221,7 @@ static void init_gl_resources(void) {
         -1.f, -1.f,  1.f,  1.f, -1.f,  1.f
     };
     glGenBuffers(1, &g_vbo_sky);
-    glBindBuffer(GL_ARRAY_BUFFER, g_vbo_sky);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(sky_quad), sky_quad, GL_STATIC_DRAW);
+    fbw_upload_data(g_vbo_sky, sky_quad, (int)sizeof(sky_quad), GL_STATIC_DRAW);
 
     glGenBuffers(1, &g_vbo_band1);
     glGenBuffers(1, &g_vbo_band2);
@@ -721,7 +1244,10 @@ static void init_gl_resources(void) {
         g_l1_inw_vbo_dirty[i] = 1;
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     g_bound_vbo = 0;
+    g_bound_vbo_off = -1;
+    g_bound_ibo = 0;
     g_chunks_dirty = 1;
     g_macro_dirty = 1;
     g_shell_dirty = 1;
@@ -1301,9 +1827,11 @@ static void mesh_inward_slot(int layer, int slot, int lx, int ly, int lz,
 static void mesh_neighbor_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_grow, int nb, int stride) {
     (void)stride;
     if (!g_nb_has_blocks[nb]) return;
-    float ox = (float)(g_neighbor_dx[nb] * 16);
-    float oy = (float)(g_neighbor_dy[nb] * 16);
-    float oz = (float)(g_neighbor_dz[nb] * 16);
+    // Mesh in local chunk coordinates (0..16); the draw pass applies the
+    // per-neighbor chunk offset through a translated MVP.
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float oz = 0.0f;
     const uint8_t *arr = g_neighbors[nb];
     uint8_t mask[256];
     int d, u, v, w, h, k;
@@ -1671,20 +2199,32 @@ static void refresh_inward_grid(void) {
         g_inward_grid[i] = -1;
         g_l1_inward_grid[i] = -1;
     }
+    for (i = 0; i < MAX_INWARD_SLOTS; i++) g_inw_grid_on[i] = 0;
+    for (i = 0; i < MAX_L1_INWARD_SLOTS; i++) g_l1_inw_grid_on[i] = 0;
     for (i = 0; i < MAX_INWARD_SLOTS; i++) {
-        if (g_inward_valid[i] &&
+        if (g_inward_valid[i] && g_inw_ready[i] && g_inw_vcnt[i] > 0 &&
             g_inward_bx[i] >= 0 && g_inward_bx[i] < 16 &&
             g_inward_by[i] >= 0 && g_inward_by[i] < 16 &&
-            g_inward_bz[i] >= 0 && g_inward_bz[i] < 16) {
+            g_inward_bz[i] >= 0 && g_inward_bz[i] < 16 &&
+            g_inw_draw_x[i] == g_inward_bx[i] && g_inw_draw_y[i] == g_inward_by[i] &&
+            g_inw_draw_z[i] == g_inward_bz[i]) {
             g_inward_grid[(g_inward_by[i] << 8) | (g_inward_bz[i] << 4) | g_inward_bx[i]] = i;
+            g_inw_grid_on[i] = 1;
         }
     }
     for (i = 0; i < MAX_L1_INWARD_SLOTS; i++) {
-        if (g_l1_inward_valid[i] &&
+        if (g_l1_inward_valid[i] && g_l1_inw_ready[i] && g_l1_inw_vcnt[i] > 0 &&
+            g_parent_valid[0] &&
             g_l1_inward_bx[i] >= 0 && g_l1_inward_bx[i] < 16 &&
             g_l1_inward_by[i] >= 0 && g_l1_inward_by[i] < 16 &&
             g_l1_inward_bz[i] >= 0 && g_l1_inward_bz[i] < 16) {
-            g_l1_inward_grid[(g_l1_inward_by[i] << 8) | (g_l1_inward_bz[i] << 4) | g_l1_inward_bx[i]] = i;
+            int wx = -g_parent_bx[0] * 16 + g_l1_inward_bx[i] * 16;
+            int wy = -g_parent_by[0] * 16 + g_l1_inward_by[i] * 16;
+            int wz = -g_parent_bz[0] * 16 + g_l1_inward_bz[i] * 16;
+            if (g_l1_inw_draw_x[i] == wx && g_l1_inw_draw_y[i] == wy && g_l1_inw_draw_z[i] == wz) {
+                g_l1_inward_grid[(g_l1_inward_by[i] << 8) | (g_l1_inward_bz[i] << 4) | g_l1_inward_bx[i]] = i;
+                g_l1_inw_grid_on[i] = 1;
+            }
         }
     }
 }
@@ -1708,23 +2248,41 @@ static void compute_parent_origins(double ox_out[MAX_PARENTS], double oy_out[MAX
     }
 }
 
-// Rebuilds ONLY Layer 0 + Layer 1 into g_vbo_band1 (neighbors live in per-slot VBOs!)
+// Rebuilds Layer 0 + Layer 1 base meshes (split into indexed slab meshes;
+// neighbors and inward previews live in per-slot slab meshes/VBO fallbacks).
 static void rebuild_band1_shell(const double ox[MAX_PARENTS], const double oy[MAX_PARENTS], const double oz[MAX_PARENTS]) {
     refresh_inward_grid();
     g_band1_cnt = 0;
+    g_band1_l0_cnt = 0;
+    g_band1_l1_cnt = 0;
     mesh_layer_to(&g_band1_verts, &g_band1_cnt, &g_band1_cap, 1,
                   0, 1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0, 0.0f, 1);
+    g_band1_l0_cnt = g_band1_cnt;
     if (g_parent_valid[0]) {
         mesh_layer_to(&g_band1_verts, &g_band1_cnt, &g_band1_cap, 1,
                       1, 16.0f, (float)ox[0], (float)oy[0], (float)oz[0],
                       g_parent_bx[0], g_parent_by[0], g_parent_bz[0], 1, 32.0f, 1);
     }
-    if (g_gl_ready && g_band1_cnt > 0 && g_band1_verts != NULL) {
-        glBindBuffer(GL_ARRAY_BUFFER, g_vbo_band1);
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_band1_cnt * sizeof(FbwVert)),
-                     g_band1_verts, GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_band1_l1_cnt = g_band1_cnt - g_band1_l0_cnt;
+    if (g_gl_ready) {
+        if (g_band1_cnt > 0 && g_band1_verts != NULL) {
+            int ok0 = upload_indexed_mesh(&g_band1_l0_mesh, g_band1_verts, g_band1_l0_cnt);
+            int ok1 = ok0 ? upload_indexed_mesh(&g_band1_l1_mesh,
+                                                g_band1_verts + g_band1_l0_cnt,
+                                                g_band1_l1_cnt) : 0;
+            if (!ok0 || !ok1) {
+                mesh_clear_retired(&g_band1_l0_mesh);
+                mesh_clear_retired(&g_band1_l1_mesh);
+                fbw_upload_data(g_vbo_band1, g_band1_verts,
+                                g_band1_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
+        } else {
+            mesh_clear_retired(&g_band1_l0_mesh);
+            mesh_clear_retired(&g_band1_l1_mesh);
+        }
     }
+    stat_mesh_built(g_band1_cnt);
     g_shell_dirty = 0;
 }
 
@@ -1732,46 +2290,69 @@ static inline int aabb_in_frustum(const float planes[6][4],
                                   float x0, float y0, float z0,
                                   float x1, float y1, float z1);
 
-// Rebuilds dirty neighbor slots into their individual VBOs:
-// Pass 0 rebuilds ALL frustum-visible dirty chunks immediately so Layer 1 never exposes blank holes.
-// Pass 1 lazily meshes offscreen dirty chunks (16/frame) for smooth panning.
-static void rebuild_dirty_neighbors(const float planes[6][4]) {
-    int pass, ring, nb;
-    for (pass = 0; pass < 2; pass++) {
-        int offscreen_budget = 16;
-        for (ring = 1; ring <= 3; ring++) {
-            for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
-                if (!g_nb_vbo_dirty[nb]) continue;
-                if (!g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) {
-                    g_nb_vcnt[nb] = 0;
-                    g_nb_vbo_dirty[nb] = 0;
-                    continue;
-                }
-                int ax = abs(g_neighbor_dx[nb]), ay = abs(g_neighbor_dy[nb]), az = abs(g_neighbor_dz[nb]);
-                int rmax = (ax >= ay && ax >= az) ? ax : ((ay >= az) ? ay : az);
-                if (rmax != ring) continue;
-                float nx0 = (float)(g_neighbor_dx[nb] * 16);
-                float ny0 = (float)(g_neighbor_dy[nb] * 16);
-                float nz0 = (float)(g_neighbor_dz[nb] * 16);
-                int vis = aabb_in_frustum(planes, nx0, ny0, nz0, nx0 + 16.0f, ny0 + 16.0f, nz0 + 16.0f);
-                if ((pass == 0 && !vis) || (pass == 1 && vis)) continue;
-                if (pass == 1 && ring >= 2 && offscreen_budget <= 0) {
-                    goto done_nb;
-                }
-
-                int cnt = 0;
-                mesh_neighbor_to(&g_slot_verts, &cnt, &g_slot_cap, 1, nb, 1);
-                g_nb_vcnt[nb] = cnt;
-                if (g_gl_ready && cnt > 0 && g_slot_verts != NULL) {
-                    glBindBuffer(GL_ARRAY_BUFFER, g_nb_vbos[nb]);
-                    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cnt * sizeof(FbwVert)), g_slot_verts, GL_DYNAMIC_DRAW);
-                }
-                g_nb_vbo_dirty[nb] = 0;
-                if (pass == 1 && ring >= 2) offscreen_budget--;
+static void rebuild_neighbor_slot_vbo(int nb) {
+    int cnt = 0;
+    mesh_neighbor_to(&g_slot_verts, &cnt, &g_slot_cap, 1, nb, 1);
+    g_nb_vcnt[nb] = cnt;
+    if (g_gl_ready) {
+        if (cnt > 0 && g_slot_verts != NULL) {
+            if (!upload_indexed_mesh(&g_nb_mesh[nb], g_slot_verts, cnt)) {
+                mesh_clear_retired(&g_nb_mesh[nb]);
+                fbw_upload_data(g_nb_vbos[nb], g_slot_verts,
+                                cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
             }
+        } else {
+            upload_indexed_mesh(&g_nb_mesh[nb], NULL, 0);
         }
     }
-done_nb:
+    stat_mesh_built(cnt);
+    g_nb_vbo_dirty[nb] = 0;
+}
+
+// Rebuilds dirty neighbor slots into their individual VBOs. Immediate ring-1
+// chunks always refresh in the same frame (no visible holes after depth/chunk
+// transitions); outer rings run nearest-first under a per-frame budget that
+// keeps pace with resolve_pending_neighbors().
+static void rebuild_dirty_neighbors(const float planes[6][4]) {
+    (void)planes;
+    int nb;
+    for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
+        if (!g_nb_vbo_dirty[nb]) continue;
+        if (!g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) {
+            g_nb_vcnt[nb] = 0;
+            g_nb_vbo_dirty[nb] = 0;
+            mesh_clear_retired(&g_nb_mesh[nb]);
+        }
+    }
+
+    for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
+        if (!g_nb_vbo_dirty[nb] || !g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) continue;
+        int ax = g_neighbor_dx[nb] < 0 ? -g_neighbor_dx[nb] : g_neighbor_dx[nb];
+        int ay = g_neighbor_dy[nb] < 0 ? -g_neighbor_dy[nb] : g_neighbor_dy[nb];
+        int az = g_neighbor_dz[nb] < 0 ? -g_neighbor_dz[nb] : g_neighbor_dz[nb];
+        int mx = ax >= ay && ax >= az ? ax : (ay >= az ? ay : az);
+        if (mx <= 1) rebuild_neighbor_slot_vbo(nb);
+    }
+
+    int budget = NB_REBUILD_BUDGET_PER_FRAME;
+    while (budget > 0) {
+        int best = -1;
+        float best_d2 = 0.0f;
+        for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
+            if (!g_nb_vbo_dirty[nb] || !g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) continue;
+            float cx = (float)(g_neighbor_dx[nb] * 16) + 8.0f - g_cam_x;
+            float cy = (float)(g_neighbor_dy[nb] * 16) + 8.0f - g_cam_y;
+            float cz = (float)(g_neighbor_dz[nb] * 16) + 8.0f - g_cam_z;
+            float d2 = cx * cx + cy * cy + cz * cz;
+            if (best < 0 || d2 < best_d2) {
+                best = nb;
+                best_d2 = d2;
+            }
+        }
+        if (best < 0) break;
+        rebuild_neighbor_slot_vbo(best);
+        budget--;
+    }
     if (g_gl_ready) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         g_bound_vbo = 0;
@@ -1784,9 +2365,9 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     int l1_budget = INW_L1_REBUILD_BUDGET;
     int more_pending = 0;
 
+    // Update LOD tiers for every resident Layer-0 inward slot first.
     for (si = 0; si < MAX_INWARD_SLOTS; si++) {
         if (!g_inward_valid[si]) {
-            g_inw_vcnt[si] = 0;
             g_inw_vbo_dirty[si] = 0;
             continue;
         }
@@ -1796,28 +2377,64 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
             g_inward_tier[si] = tier;
             g_inw_vbo_dirty[si] = 1;
         }
-        if (g_inw_vbo_dirty[si]) {
-            if (l0_budget <= 0 && g_inw_vcnt[si] > 0) {
-                more_pending = 1;
-                continue;
+    }
+    // Nearest-first, hard per-frame budget (also applies when old vcnt == 0).
+    while (l0_budget > 0) {
+        int best = -1;
+        float best_d2 = 0.0f;
+        for (si = 0; si < MAX_INWARD_SLOTS; si++) {
+            if (!g_inward_valid[si] || !g_inw_vbo_dirty[si]) continue;
+            float dx = (float)g_inward_bx[si] + 0.5f - g_cam_x;
+            float dy = (float)g_inward_by[si] + 0.5f - g_cam_y;
+            float dz = (float)g_inward_bz[si] + 0.5f - g_cam_z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (best < 0 || d2 < best_d2) {
+                best = si;
+                best_d2 = d2;
             }
-            int cnt = 0;
-            if (tier == 1) {
-                mesh_inward_slot(0, si, g_inward_bx[si], g_inward_by[si], g_inward_bz[si],
-                                 1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0,
-                                 16.0f, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        }
+        if (best < 0) break;
+        int tier = g_inward_tier[best];
+        int cnt = 0;
+        if (tier == 1) {
+            mesh_inward_slot(0, best, g_inward_bx[best], g_inward_by[best], g_inward_bz[best],
+                             1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0,
+                             16.0f, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        } else {
+            mesh_inward_slot_pooled(0, best, g_inward_bx[best], g_inward_by[best], g_inward_bz[best],
+                                    1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0,
+                                    16.0f, tier, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        }
+        // Keep old VBO hidden until the replacement mesh is ready and the
+        // coarse shell has been rebuilt to skip this block.
+        int was_grid_on = g_inw_grid_on[best] ? 1 : 0;
+        g_inw_vcnt[best] = cnt;
+        g_inw_draw_x[best] = g_inward_bx[best];
+        g_inw_draw_y[best] = g_inward_by[best];
+        g_inw_draw_z[best] = g_inward_bz[best];
+        if (g_gl_ready) {
+            if (cnt > 0 && g_slot_verts != NULL) {
+                if (!upload_indexed_mesh(&g_inw_mesh[best], g_slot_verts, cnt)) {
+                    mesh_clear_retired(&g_inw_mesh[best]);
+                    fbw_upload_data(g_inw_vbos[best], g_slot_verts,
+                                    cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
+                }
             } else {
-                mesh_inward_slot_pooled(0, si, g_inward_bx[si], g_inward_by[si], g_inward_bz[si],
-                                        1.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0, 0,
-                                        16.0f, tier, &g_slot_verts, &cnt, &g_slot_cap, 1);
+                upload_indexed_mesh(&g_inw_mesh[best], NULL, 0);
             }
-            g_inw_vcnt[si] = cnt;
-            if (g_gl_ready && cnt > 0 && g_slot_verts != NULL) {
-                glBindBuffer(GL_ARRAY_BUFFER, g_inw_vbos[si]);
-                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cnt * sizeof(FbwVert)), g_slot_verts, GL_DYNAMIC_DRAW);
-            }
-            g_inw_vbo_dirty[si] = 0;
-            if (tier <= 2) l0_budget--;
+        }
+        stat_mesh_built(cnt);
+        g_inw_ready[best] = 1;
+        if (was_grid_on != (cnt > 0 ? 1 : 0) || (cnt > 0 && !was_grid_on)) {
+            g_shell_dirty = 1;
+        }
+        g_inw_vbo_dirty[best] = 0;
+        l0_budget--;
+    }
+    for (si = 0; si < MAX_INWARD_SLOTS; si++) {
+        if (g_inward_valid[si] && g_inw_vbo_dirty[si]) {
+            more_pending = 1;
+            break;
         }
     }
 
@@ -1827,7 +2444,6 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
         if (!g_l1_inward_valid[si] || !g_parent_valid[0] ||
             is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
-            g_l1_inw_vcnt[si] = 0;
             g_l1_inw_vbo_dirty[si] = 0;
             continue;
         }
@@ -1837,30 +2453,65 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
             g_l1_inward_tier[si] = tier;
             g_l1_inw_vbo_dirty[si] = 1;
         }
-        if (g_l1_inw_vbo_dirty[si]) {
-            if (l1_budget <= 0 && g_l1_inw_vcnt[si] > 0) {
-                more_pending = 1;
-                continue;
+    }
+    while (l1_budget > 0) {
+        int best = -1;
+        float best_d2 = 0.0f;
+        for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
+            if (!g_l1_inward_valid[si] || !g_parent_valid[0] || !g_l1_inw_vbo_dirty[si] ||
+                is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) continue;
+            float dx = l1ox + (float)g_l1_inward_bx[si] * 16.0f + 8.0f - g_cam_x;
+            float dy = l1oy + (float)g_l1_inward_by[si] * 16.0f + 8.0f - g_cam_y;
+            float dz = l1oz + (float)g_l1_inward_bz[si] * 16.0f + 8.0f - g_cam_z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (best < 0 || d2 < best_d2) {
+                best = si;
+                best_d2 = d2;
             }
-            int cnt = 0;
-            if (tier == 1) {
-                mesh_inward_slot(1, si, g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si],
-                                 16.0f, l1ox, l1oy, l1oz,
-                                 g_parent_bx[0], g_parent_by[0], g_parent_bz[0], 1,
-                                 0.0f, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        }
+        if (best < 0) break;
+        int tier = g_l1_inward_tier[best];
+        int cnt = 0;
+        if (tier == 1) {
+            mesh_inward_slot(1, best, g_l1_inward_bx[best], g_l1_inward_by[best], g_l1_inward_bz[best],
+                             16.0f, l1ox, l1oy, l1oz,
+                             g_parent_bx[0], g_parent_by[0], g_parent_bz[0], 1,
+                             0.0f, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        } else {
+            mesh_inward_slot_pooled(1, best, g_l1_inward_bx[best], g_l1_inward_by[best], g_l1_inward_bz[best],
+                                    16.0f, l1ox, l1oy, l1oz,
+                                    g_parent_bx[0], g_parent_by[0], g_parent_bz[0], 1,
+                                    0.0f, tier, &g_slot_verts, &cnt, &g_slot_cap, 1);
+        }
+        int was_grid_on = g_l1_inw_grid_on[best] ? 1 : 0;
+        g_l1_inw_vcnt[best] = cnt;
+        g_l1_inw_draw_x[best] = -g_parent_bx[0] * 16 + g_l1_inward_bx[best] * 16;
+        g_l1_inw_draw_y[best] = -g_parent_by[0] * 16 + g_l1_inward_by[best] * 16;
+        g_l1_inw_draw_z[best] = -g_parent_bz[0] * 16 + g_l1_inward_bz[best] * 16;
+        if (g_gl_ready) {
+            if (cnt > 0 && g_slot_verts != NULL) {
+                if (!upload_indexed_mesh(&g_l1_inw_mesh[best], g_slot_verts, cnt)) {
+                    mesh_clear_retired(&g_l1_inw_mesh[best]);
+                    fbw_upload_data(g_l1_inw_vbos[best], g_slot_verts,
+                                    cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
+                }
             } else {
-                mesh_inward_slot_pooled(1, si, g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si],
-                                        16.0f, l1ox, l1oy, l1oz,
-                                        g_parent_bx[0], g_parent_by[0], g_parent_bz[0], 1,
-                                        0.0f, tier, &g_slot_verts, &cnt, &g_slot_cap, 1);
+                upload_indexed_mesh(&g_l1_inw_mesh[best], NULL, 0);
             }
-            g_l1_inw_vcnt[si] = cnt;
-            if (g_gl_ready && cnt > 0 && g_slot_verts != NULL) {
-                glBindBuffer(GL_ARRAY_BUFFER, g_l1_inw_vbos[si]);
-                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cnt * sizeof(FbwVert)), g_slot_verts, GL_DYNAMIC_DRAW);
-            }
-            g_l1_inw_vbo_dirty[si] = 0;
-            if (tier <= 2) l1_budget--;
+        }
+        stat_mesh_built(cnt);
+        g_l1_inw_ready[best] = 1;
+        if (was_grid_on != (cnt > 0 ? 1 : 0) || (cnt > 0 && !was_grid_on)) {
+            g_shell_dirty = 1;
+        }
+        g_l1_inw_vbo_dirty[best] = 0;
+        l1_budget--;
+    }
+    for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
+        if (g_l1_inward_valid[si] && g_parent_valid[0] && g_l1_inw_vbo_dirty[si] &&
+            !is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
+            more_pending = 1;
+            break;
         }
     }
     if (g_gl_ready) glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -1882,11 +2533,17 @@ static void rebuild_macro_bands(const double ox[MAX_PARENTS], const double oy[MA
                       3, 256.0f, (float)(ox[2] / 16.0), (float)(oy[2] / 16.0), (float)(oz[2] / 16.0),
                       g_parent_bx[2], g_parent_by[2], g_parent_bz[2], 1, 32.0f, 0);
     }
-    if (g_gl_ready && g_band2_cnt > 0) {
-        glBindBuffer(GL_ARRAY_BUFFER, g_vbo_band2);
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_band2_cnt * sizeof(FbwVert)),
-                     g_band2_verts, GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (g_gl_ready) {
+        if (g_band2_cnt > 0) {
+            if (!upload_indexed_mesh(&g_band2_mesh, g_band2_verts, g_band2_cnt)) {
+                mesh_clear_retired(&g_band2_mesh);
+                fbw_upload_data(g_vbo_band2, g_band2_verts,
+                                g_band2_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
+        } else {
+            upload_indexed_mesh(&g_band2_mesh, NULL, 0);
+        }
     }
 
     // Band 3: Layers 4 (65536x) & 5 (1048576x) divided by 4096.0
@@ -1903,11 +2560,17 @@ static void rebuild_macro_bands(const double ox[MAX_PARENTS], const double oy[MA
                       5, 256.0f, (float)(ox[4] / 4096.0), (float)(oy[4] / 4096.0), (float)(oz[4] / 4096.0),
                       g_parent_bx[4], g_parent_by[4], g_parent_bz[4], 1, 32.0f, 0);
     }
-    if (g_gl_ready && g_band3_cnt > 0) {
-        glBindBuffer(GL_ARRAY_BUFFER, g_vbo_band3);
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_band3_cnt * sizeof(FbwVert)),
-                     g_band3_verts, GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    if (g_gl_ready) {
+        if (g_band3_cnt > 0) {
+            if (!upload_indexed_mesh(&g_band3_mesh, g_band3_verts, g_band3_cnt)) {
+                mesh_clear_retired(&g_band3_mesh);
+                fbw_upload_data(g_vbo_band3, g_band3_verts,
+                                g_band3_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            }
+        } else {
+            upload_indexed_mesh(&g_band3_mesh, NULL, 0);
+        }
     }
     g_macro_dirty = 0;
 }
@@ -2310,16 +2973,61 @@ static void build_mvp_band(float *m, float aspect, float cam_x, float cam_y, flo
     m[12] = p00 * vx;  m[13] = p11 * vy;  m[14] = p22 * vz + p23; m[15] = -vz;
 }
 
-static void draw_vert_buffer(GLuint vbo, int vert_cnt) {
-    if (vert_cnt <= 0) return;
+/* out = m * translate(tx,ty,tz): adjust the translation column (column 3). */
+static void build_mvp_translated(float *out, const float *m, float tx, float ty, float tz) {
+    for (int i = 0; i < 16; i++) out[i] = m[i];
+    for (int r = 0; r < 4; r++) {
+        out[12 + r] = m[12 + r] + m[0 + r] * tx + m[4 + r] * ty + m[8 + r] * tz;
+    }
+}
+
+static void bind_vert_layout(GLuint vbo, int byte_off) {
     if (g_bound_vbo != vbo) {
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         g_bound_vbo = vbo;
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)0);
-        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)12);
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(FbwVert), (const void *)28);
+        g_bound_vbo_off = -1;
     }
-    glDrawArrays(GL_TRIANGLES, 0, vert_cnt);
+    if (g_bound_vbo_off != byte_off) {
+        g_bound_vbo_off = byte_off;
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)(uintptr_t)byte_off);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)(uintptr_t)(byte_off + 12));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(FbwVert), (const void *)(uintptr_t)(byte_off + 28));
+    }
+}
+
+static void draw_vert_buffer_range(GLuint vbo, int first_vert, int vert_cnt, int pass) {
+    if (vert_cnt <= 0) return;
+    bind_vert_layout(vbo, 0);
+    glDrawArrays(GL_TRIANGLES, first_vert, vert_cnt);
+    stat_draw_arrays(pass, vert_cnt);
+}
+
+static void draw_vert_buffer(GLuint vbo, int vert_cnt, int pass) {
+    draw_vert_buffer_range(vbo, 0, vert_cnt, pass);
+}
+
+static void draw_gpu_mesh(const FbwGpuMesh *mesh, GLuint legacy_vbo,
+                          int legacy_first, int legacy_cnt, int pass) {
+    if (mesh && mesh->indexed && mesh->section_count > 0) {
+        for (int i = 0; i < mesh->section_count; i++) {
+            const FbwMeshSection *sec = &mesh->sections[i];
+            if (sec->quad_count <= 0) continue;
+            const FbwSlab *sl = &g_slabs[sec->slab];
+            int base_off = sec->quad_start * FBW_BYTES_PER_QUAD;
+            int ioff = base_off + sec->quad_count * FBW_VERT_BYTES_PER_QUAD;
+            int idx_cnt = sec->quad_count * 6;
+            bind_vert_layout(sl->buf, base_off);
+            if (g_bound_ibo != sl->buf) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, sl->buf);
+                g_bound_ibo = sl->buf;
+            }
+            glDrawElements(GL_TRIANGLES, idx_cnt, GL_UNSIGNED_SHORT,
+                           (const void *)(uintptr_t)ioff);
+            stat_draw_elements(pass, idx_cnt);
+        }
+        return;
+    }
+    draw_vert_buffer_range(legacy_vbo, legacy_first, legacy_cnt, pass);
 }
 
 // === Exported C API called from Goose (integer-only FFI) ===
@@ -2346,11 +3054,23 @@ FBW_VIS_DEFAULT void fbw_gl_set_camera(int px_mm, int py_mm, int pz_mm,
 
 FBW_VIS_DEFAULT void fbw_gl_set_parent_meta(int layer, int valid, int bx, int by, int bz, int biome) {
     if (layer < 0 || layer >= MAX_PARENTS) return;
-    if (g_parent_valid[layer] != valid || g_parent_bx[layer] != bx ||
-        g_parent_by[layer] != by || g_parent_bz[layer] != bz ||
-        g_parent_biome[layer] != biome) {
-        if (layer == 0) g_shell_dirty = 1;
-        else g_macro_dirty = 1;
+    int changed = (g_parent_valid[layer] != valid || g_parent_bx[layer] != bx ||
+                   g_parent_by[layer] != by || g_parent_bz[layer] != bz ||
+                   g_parent_biome[layer] != biome);
+    if (changed) {
+        if (layer == 0) {
+            g_shell_dirty = 1;
+            g_inward_dirty = 1;
+            // Layer-1 inward geometry is positioned relative to parent 0.
+            for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
+                if (g_l1_inward_valid[si]) {
+                    g_l1_inw_ready[si] = 0;
+                    g_l1_inw_vbo_dirty[si] = 1;
+                }
+            }
+        } else {
+            g_macro_dirty = 1;
+        }
     }
     g_parent_valid[layer] = valid;
     g_parent_bx[layer] = bx;
@@ -2359,22 +3079,70 @@ FBW_VIS_DEFAULT void fbw_gl_set_parent_meta(int layer, int valid, int bx, int by
     g_parent_biome[layer] = biome;
 }
 
+static void mark_l0_inward_around_block(int bx, int by, int bz) {
+    for (int dz = -1; dz <= 1; dz++) {
+        int nz = bz + dz;
+        if (nz < 0 || nz >= 16) continue;
+        for (int dy = -1; dy <= 1; dy++) {
+            int ny = by + dy;
+            if (ny < 0 || ny >= 16) continue;
+            for (int dx = -1; dx <= 1; dx++) {
+                int nx = bx + dx;
+                if (nx < 0 || nx >= 16) continue;
+                int si = g_inward_grid[(ny << 8) | (nz << 4) | nx];
+                if (si >= 0 && si < MAX_INWARD_SLOTS && g_inward_valid[si] &&
+                    g_inward_bx[si] == nx && g_inward_by[si] == ny && g_inward_bz[si] == nz) {
+                    g_inw_vbo_dirty[si] = 1;
+                }
+            }
+        }
+    }
+}
+
 FBW_VIS_DEFAULT void fbw_gl_push_chunk_quad(int layer, int qidx, int packed4) {
     if (layer < 0 || layer >= MAX_LAYERS || qidx < 0 || qidx >= 1024) return;
     uint32_t u = (uint32_t)packed4;
     int base = qidx * 4;
-    uint8_t b0 = (uint8_t)(u & 0xffu);
-    uint8_t b1 = (uint8_t)((u >> 8) & 0xffu);
-    uint8_t b2 = (uint8_t)((u >> 16) & 0xffu);
-    uint8_t b3 = (uint8_t)((u >> 24) & 0xffu);
-    if (g_chunks[layer][base + 0] != b0 || g_chunks[layer][base + 1] != b1 ||
-        g_chunks[layer][base + 2] != b2 || g_chunks[layer][base + 3] != b3) {
-        g_chunks[layer][base + 0] = b0;
-        g_chunks[layer][base + 1] = b1;
-        g_chunks[layer][base + 2] = b2;
-        g_chunks[layer][base + 3] = b3;
-        if (layer <= 1) g_shell_dirty = 1;
-        else g_macro_dirty = 1;
+    uint8_t nb[4] = {
+        (uint8_t)(u & 0xffu),
+        (uint8_t)((u >> 8) & 0xffu),
+        (uint8_t)((u >> 16) & 0xffu),
+        (uint8_t)((u >> 24) & 0xffu)
+    };
+    int changed[4];
+    int any_changed = 0;
+    for (int ci = 0; ci < 4; ci++) {
+        changed[ci] = (g_chunks[layer][base + ci] != nb[ci]) ? 1 : 0;
+        if (changed[ci]) {
+            g_chunks[layer][base + ci] = nb[ci];
+            any_changed = 1;
+        }
+    }
+    if (any_changed) {
+        if (layer <= 1) {
+            g_shell_dirty = 1;
+            g_inward_dirty = 1;
+        }
+        if (layer == 0) {
+            // Neighbor and inward boundary meshes consult the active chunk, so
+            // their VBOs must refresh when its block content changes. Neighbor
+            // offsets are rechecked in the draw pass after metas sync.
+            g_active_chunk_dirty = 1;
+            int y = qidx >> 6;
+            int z = (qidx >> 2) & 15;
+            int x0 = (qidx & 3) * 4;
+            for (int ci = 0; ci < 4; ci++) {
+                if (changed[ci]) {
+                    mark_l0_inward_around_block(x0 + ci, y, z);
+                }
+            }
+        } else if (layer == 1) {
+            for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
+                if (g_l1_inward_valid[si]) g_l1_inw_vbo_dirty[si] = 1;
+            }
+        } else {
+            g_macro_dirty = 1;
+        }
     }
 }
 
@@ -2398,6 +3166,22 @@ FBW_VIS_DEFAULT void fbw_gl_set_neighbor_meta(int nb, int valid, int dx, int dy,
     int old_valid = g_neighbor_valid[nb];
     int old_dx = g_neighbor_dx[nb], old_dy = g_neighbor_dy[nb], old_dz = g_neighbor_dz[nb];
 
+    if (old_valid && valid) {
+        // Coordinate/biome-only update: keep block data and local-space VBO.
+        if (old_dx >= -3 && old_dx <= 3 && old_dy >= -3 && old_dy <= 3 && old_dz >= -3 && old_dz <= 3) {
+            int oidx = neigh_map_idx(old_dx, old_dy, old_dz);
+            if (g_neighbor_map[oidx] == nb + 1) g_neighbor_map[oidx] = 0;
+        }
+        g_neighbor_dx[nb] = dx;
+        g_neighbor_dy[nb] = dy;
+        g_neighbor_dz[nb] = dz;
+        g_neighbor_biome[nb] = biome;
+        if (dx >= -3 && dx <= 3 && dy >= -3 && dy <= 3 && dz >= -3 && dz <= 3) {
+            g_neighbor_map[neigh_map_idx(dx, dy, dz)] = nb + 1;
+        }
+        return;
+    }
+
     // O(1) incremental neighbor map update
     if (old_valid && old_dx >= -3 && old_dx <= 3 && old_dy >= -3 && old_dy <= 3 && old_dz >= -3 && old_dz <= 3) {
         int oidx = neigh_map_idx(old_dx, old_dy, old_dz);
@@ -2408,6 +3192,7 @@ FBW_VIS_DEFAULT void fbw_gl_set_neighbor_meta(int nb, int valid, int dx, int dy,
         memset(g_neighbors[nb], BLK_AIR, CHUNK_VOL);
     }
     g_nb_vcnt[nb] = 0;
+    mesh_clear_retired(&g_nb_mesh[nb]);
     g_nb_has_blocks[nb] = 0;
     g_neighbor_valid[nb] = valid;
     g_neighbor_dx[nb] = dx;
@@ -2422,11 +3207,12 @@ FBW_VIS_DEFAULT void fbw_gl_set_neighbor_meta(int nb, int valid, int dx, int dy,
     if (!valid) {
         g_nb_vcnt[nb] = 0;
         g_nb_vbo_dirty[nb] = 0;
+        mesh_clear_retired(&g_nb_mesh[nb]);
     } else {
         g_nb_vbo_dirty[nb] = 1;
     }
 
-    if (old_valid != valid || (valid && (old_dx != dx || old_dy != dy || old_dz != dz))) {
+    if (old_valid != valid) {
         if (old_valid) mark_touching_neighbors_dirty(old_dx, old_dy, old_dz);
         if (valid) mark_touching_neighbors_dirty(dx, dy, dz);
     }
@@ -2455,23 +3241,37 @@ FBW_VIS_DEFAULT void fbw_gl_mark_chunks_dirty(void) {
         } else {
             g_nb_vcnt[i] = 0;
             g_nb_vbo_dirty[i] = 0;
+            mesh_clear_retired(&g_nb_mesh[i]);
         }
     }
 }
 
 FBW_VIS_DEFAULT void fbw_gl_set_inward_meta(int slot, int valid, int bx, int by, int bz, int biome) {
     if (slot < 0 || slot >= MAX_INWARD_SLOTS) return;
-    if (g_inward_valid[slot] != valid || g_inward_bx[slot] != bx || g_inward_by[slot] != by || g_inward_bz[slot] != bz) {
-        g_shell_dirty = 1;
-        g_inw_vcnt[slot] = 0;
-    }
+    int changed = (g_inward_valid[slot] != valid || g_inward_bx[slot] != bx ||
+                   g_inward_by[slot] != by || g_inward_bz[slot] != bz);
     g_inward_valid[slot] = valid;
     g_inward_bx[slot] = bx;
     g_inward_by[slot] = by;
     g_inward_bz[slot] = bz;
     g_inward_biome[slot] = biome;
-    g_inward_tier[slot] = 0;
-    g_inw_vbo_dirty[slot] = 1;
+    if (changed) {
+        g_shell_dirty = 1;
+        g_inward_tier[slot] = 0;
+        g_inw_ready[slot] = 0;
+        if (valid) {
+            g_inw_vbo_dirty[slot] = 1;
+            g_inward_dirty = 1;
+        } else {
+            g_inw_vbo_dirty[slot] = 0;
+            mesh_clear_retired(&g_inw_mesh[slot]);
+        }
+    } else if (!valid) {
+        g_inw_vbo_dirty[slot] = 0;
+        mesh_clear_retired(&g_inw_mesh[slot]);
+    }
+    // valid==1 with unchanged coords keeps old VBO/count/tier; content pushes
+    // already mark the slot dirty. Old geometry is preserved until replacement.
 }
 
 FBW_VIS_DEFAULT void fbw_gl_push_inward_quad(int slot, int qidx, int packed4) {
@@ -2482,22 +3282,36 @@ FBW_VIS_DEFAULT void fbw_gl_push_inward_quad(int slot, int qidx, int packed4) {
     g_inward[slot][base + 1] = (uint8_t)((u >> 8) & 0xffu);
     g_inward[slot][base + 2] = (uint8_t)((u >> 16) & 0xffu);
     g_inward[slot][base + 3] = (uint8_t)((u >> 24) & 0xffu);
+    g_inw_ready[slot] = 0;
+    if (g_inw_grid_on[slot]) g_shell_dirty = 1;
     g_inw_vbo_dirty[slot] = 1;
+    g_inward_dirty = 1;
 }
 
 FBW_VIS_DEFAULT void fbw_gl_set_l1_inward_meta(int slot, int valid, int bx, int by, int bz, int biome) {
     if (slot < 0 || slot >= MAX_L1_INWARD_SLOTS) return;
-    if (g_l1_inward_valid[slot] != valid || g_l1_inward_bx[slot] != bx || g_l1_inward_by[slot] != by || g_l1_inward_bz[slot] != bz) {
-        g_shell_dirty = 1;
-        g_l1_inw_vcnt[slot] = 0;
-    }
+    int changed = (g_l1_inward_valid[slot] != valid || g_l1_inward_bx[slot] != bx ||
+                   g_l1_inward_by[slot] != by || g_l1_inward_bz[slot] != bz);
     g_l1_inward_valid[slot] = valid;
     g_l1_inward_bx[slot] = bx;
     g_l1_inward_by[slot] = by;
     g_l1_inward_bz[slot] = bz;
     g_l1_inward_biome[slot] = biome;
-    g_l1_inward_tier[slot] = 0;
-    g_l1_inw_vbo_dirty[slot] = 1;
+    if (changed) {
+        g_shell_dirty = 1;
+        g_l1_inward_tier[slot] = 0;
+        g_l1_inw_ready[slot] = 0;
+        if (valid) {
+            g_l1_inw_vbo_dirty[slot] = 1;
+            g_inward_dirty = 1;
+        } else {
+            g_l1_inw_vbo_dirty[slot] = 0;
+            mesh_clear_retired(&g_l1_inw_mesh[slot]);
+        }
+    } else if (!valid) {
+        g_l1_inw_vbo_dirty[slot] = 0;
+        mesh_clear_retired(&g_l1_inw_mesh[slot]);
+    }
 }
 
 FBW_VIS_DEFAULT void fbw_gl_push_l1_inward_quad(int slot, int qidx, int packed4) {
@@ -2508,7 +3322,10 @@ FBW_VIS_DEFAULT void fbw_gl_push_l1_inward_quad(int slot, int qidx, int packed4)
     g_l1_inward[slot][base + 1] = (uint8_t)((u >> 8) & 0xffu);
     g_l1_inward[slot][base + 2] = (uint8_t)((u >> 16) & 0xffu);
     g_l1_inward[slot][base + 3] = (uint8_t)((u >> 24) & 0xffu);
+    g_l1_inw_ready[slot] = 0;
+    if (g_l1_inw_grid_on[slot]) g_shell_dirty = 1;
     g_l1_inw_vbo_dirty[slot] = 1;
+    g_inward_dirty = 1;
 }
 
 FBW_VIS_DEFAULT void fbw_gl_set_lod_config(int disable_lod, int lod_dist_level) {
@@ -2596,8 +3413,79 @@ FBW_VIS_DEFAULT void fbw_gl_push_beam(int active, int x1_mm, int y1_mm, int z1_m
     g_beam_rgb = (uint32_t)rgb;
 }
 
+static void stat_end_frame(long long t_start) {
+    long long t1 = fbw_now_us();
+    int dur = (int)(t1 - t_start);
+    if (dur < 0) dur = 0;
+    g_stats.t_render_us = dur;
+    g_stats.lifetime_frames++;
+    g_stats.t_render_total_us += dur;
+    if (dur > g_stats.t_render_max_us) g_stats.t_render_max_us = dur;
+}
+
+static void draw_neighbor_nodes(const float base_mvp[16], const float planes[6][4],
+                                int pass, const float lp_buf[MAX_LIGHTS * 4]) {
+    float mvp_nb[16];
+    float lp_nb[MAX_LIGHTS * 4];
+    for (int nb = 0; nb < MAX_NEIGHBORS; nb++) {
+        if (!g_neighbor_valid[nb] || g_nb_vcnt[nb] <= 0) continue;
+        float nx0 = (float)(g_neighbor_dx[nb] * 16);
+        float ny0 = (float)(g_neighbor_dy[nb] * 16);
+        float nz0 = (float)(g_neighbor_dz[nb] * 16);
+        if (aabb_in_frustum(planes, nx0, ny0, nz0, nx0 + 16.0f, ny0 + 16.0f, nz0 + 16.0f)) {
+            build_mvp_translated(mvp_nb, base_mvp, nx0, ny0, nz0);
+            glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp_nb);
+            glUniform3f(g_u_cam, g_cam_x - nx0, g_cam_y - ny0, g_cam_z - nz0);
+            if (g_u_light_pos >= 0) {
+                for (int li = 0; li < MAX_LIGHTS; li++) {
+                    lp_nb[li * 4 + 0] = lp_buf[li * 4 + 0] - nx0;
+                    lp_nb[li * 4 + 1] = lp_buf[li * 4 + 1] - ny0;
+                    lp_nb[li * 4 + 2] = lp_buf[li * 4 + 2] - nz0;
+                    lp_nb[li * 4 + 3] = lp_buf[li * 4 + 3];
+                }
+                glUniform4fv(g_u_light_pos, MAX_LIGHTS, lp_nb);
+            }
+            draw_gpu_mesh(&g_nb_mesh[nb], g_nb_vbos[nb], 0, g_nb_vcnt[nb], pass);
+        }
+    }
+    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, base_mvp);
+    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
+    if (g_u_light_pos >= 0) glUniform4fv(g_u_light_pos, MAX_LIGHTS, lp_buf);
+}
+
+static void draw_l0_inward_nodes(const float planes[6][4], int pass) {
+    for (int si = 0; si < MAX_INWARD_SLOTS; si++) {
+        if (!g_inward_valid[si] || !g_inw_grid_on[si] || g_inw_vcnt[si] <= 0) continue;
+        float bx0 = (float)g_inw_draw_x[si];
+        float by0 = (float)g_inw_draw_y[si];
+        float bz0 = (float)g_inw_draw_z[si];
+        if (aabb_in_frustum(planes, bx0, by0, bz0, bx0 + 1.0f, by0 + 1.0f, bz0 + 1.0f)) {
+            draw_gpu_mesh(&g_inw_mesh[si], g_inw_vbos[si], 0, g_inw_vcnt[si], pass);
+        }
+    }
+}
+
+static void draw_l1_inward_nodes(const float planes[6][4], int pass) {
+    if (!g_parent_valid[0]) return;
+    for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
+        if (!g_l1_inward_valid[si] || !g_l1_inw_grid_on[si] || g_l1_inw_vcnt[si] <= 0 ||
+            is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
+            continue;
+        }
+        float bx0 = (float)g_l1_inw_draw_x[si];
+        float by0 = (float)g_l1_inw_draw_y[si];
+        float bz0 = (float)g_l1_inw_draw_z[si];
+        if (aabb_in_frustum(planes, bx0, by0, bz0, bx0 + 16.0f, by0 + 16.0f, bz0 + 16.0f)) {
+            draw_gpu_mesh(&g_l1_inw_mesh[si], g_l1_inw_vbos[si], 0, g_l1_inw_vcnt[si], pass);
+        }
+    }
+}
+
 FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
+    long long t_render0 = fbw_now_us();
     g_frame_seq++;
+    slab_process_retire();
+    stat_reset_frame();
     if (g_gl_ready && (g_frame_seq & 31u) == 1u) {
         if (!glIsProgram(g_prog_sky) || !glIsProgram(g_prog_world)) {
             g_gl_ready = 0;
@@ -2611,7 +3499,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
         }
     }
     init_gl_resources();
-    if (!g_gl_ready) return;
+    if (!g_gl_ready) { stat_end_frame(t_render0); return; }
 
     if (!g_inward_dirty && !g_disable_lod) {
         int si;
@@ -2638,19 +3526,22 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
 
     int need_ox = g_macro_dirty || g_shell_dirty || g_inward_dirty || g_chunks_dirty;
     double ox[MAX_PARENTS], oy[MAX_PARENTS], oz[MAX_PARENTS];
+    long long t_reb0 = fbw_now_us();
     if (need_ox) {
         compute_parent_origins(ox, oy, oz);
         if (g_macro_dirty || g_chunks_dirty) {
             rebuild_macro_bands(ox, oy, oz);
         }
+        if (g_inward_dirty || g_chunks_dirty) {
+            if (g_shell_dirty || g_chunks_dirty) refresh_inward_grid();
+            g_inward_dirty = rebuild_dirty_inward_slots(ox, oy, oz);
+        }
         if (g_shell_dirty || g_chunks_dirty) {
             rebuild_band1_shell(ox, oy, oz);
         }
-        if (g_inward_dirty || g_chunks_dirty) {
-            g_inward_dirty = rebuild_dirty_inward_slots(ox, oy, oz);
-        }
         g_chunks_dirty = 0;
     }
+    g_stats.t_rebuild_us = (int)(fbw_now_us() - t_reb0);
     float tr, tg, tb, br, bg, bb;
     float sun_dir[3], sun_col[3];
     biome_sky_colors(g_biome, &tr, &tg, &tb, &br, &bg, &bb, sun_dir, sun_col);
@@ -2691,11 +3582,13 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
 
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo_sky);
     g_bound_vbo = g_vbo_sky;
+    g_bound_vbo_off = -1;
     glEnableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    stat_draw_arrays(FBW_PASS_SKY, 6);
 
     // Shared 3D shader uniforms
     glEnable(GL_DEPTH_TEST);
@@ -2755,110 +3648,265 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
     glEnableVertexAttribArray(2);
 
     float mvp[16];
-    float planes[6][4];
 
     // 2. Band 3: Colossal Macro Parents (65,536x & 1,048,576x in 1/4096 scale)
+    // Split far/near with depth clear between passes (see spec §8.2).
     if (g_band3_cnt > 0) {
-        glClear(GL_DEPTH_BUFFER_BIT);
         float c3x = g_cam_x * (1.0f / 4096.0f);
         float c3y = g_cam_y * (1.0f / 4096.0f);
         float c3z = g_cam_z * (1.0f / 4096.0f);
-        build_mvp_band(mvp, aspect, c3x, c3y, c3z, 0.25f, 8192.0f);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        build_mvp_band(mvp, aspect, c3x, c3y, c3z, 80.0f, 8192.0f);
         glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
         glUniform3f(g_u_cam, c3x, c3y, c3z);
         glUniform2f(g_u_fog_params, 260.0f, 3800.0f);
         glUniform1f(g_u_fog_max, 0.56f);
-        draw_vert_buffer(g_vbo_band3, g_band3_cnt);
+        draw_gpu_mesh(&g_band3_mesh, g_vbo_band3, 0, g_band3_cnt, FBW_PASS_MACRO3_FAR);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        build_mvp_band(mvp, aspect, c3x, c3y, c3z, 0.25f, 128.0f);
+        glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
+        glUniform3f(g_u_cam, c3x, c3y, c3z);
+        glUniform2f(g_u_fog_params, 260.0f, 3800.0f);
+        glUniform1f(g_u_fog_max, 0.56f);
+        draw_gpu_mesh(&g_band3_mesh, g_vbo_band3, 0, g_band3_cnt, FBW_PASS_MACRO3_NEAR);
     }
 
     // 3. Band 2: Outer Macro Parents (256x & 4,096x in 1/16 scale)
     if (g_band2_cnt > 0) {
-        glClear(GL_DEPTH_BUFFER_BIT);
         float c2x = g_cam_x * 0.0625f;
         float c2y = g_cam_y * 0.0625f;
         float c2z = g_cam_z * 0.0625f;
-        build_mvp_band(mvp, aspect, c2x, c2y, c2z, 0.25f, 8192.0f);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        build_mvp_band(mvp, aspect, c2x, c2y, c2z, 80.0f, 8192.0f);
         glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
         glUniform3f(g_u_cam, c2x, c2y, c2z);
         glUniform2f(g_u_fog_params, 160.0f, 3200.0f);
         glUniform1f(g_u_fog_max, 0.60f);
-        draw_vert_buffer(g_vbo_band2, g_band2_cnt);
+        draw_gpu_mesh(&g_band2_mesh, g_vbo_band2, 0, g_band2_cnt, FBW_PASS_MACRO2_FAR);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        build_mvp_band(mvp, aspect, c2x, c2y, c2z, 0.25f, 128.0f);
+        glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
+        glUniform3f(g_u_cam, c2x, c2y, c2z);
+        glUniform2f(g_u_fog_params, 160.0f, 3200.0f);
+        glUniform1f(g_u_fog_max, 0.60f);
+        draw_gpu_mesh(&g_band2_mesh, g_vbo_band2, 0, g_band2_cnt, FBW_PASS_MACRO2_NEAR);
     }
 
-    // 4. Band 1: Active 1x + Layer 1 (16x) + Frustum-Culled Neighbors + Inward 1/16x LOD + Dynamic
-    glClear(GL_DEPTH_BUFFER_BIT);
-    build_mvp_band(mvp, aspect, g_cam_x, g_cam_y, g_cam_z, 0.10f, 560.0f);
-    extract_frustum_planes(mvp, planes);
-    rebuild_dirty_neighbors(planes);
-    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
-    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
+    // 4. Layer-1 parent band: far pass (near 20 / far 560) then near pass
+    // (near 0.12 / far 32) with a depth clear between. The near pass contains
+    // all geometry closer than 32 world units so the overlap 20..32 is complete.
     float fog_start = (g_biome == 1 || g_biome == 2 || g_biome == 3) ? 44.0f : 32.0f;
     float fog_max = (g_biome == 1 || g_biome == 2 || g_biome == 3) ? 0.46f : 0.62f;
+    float mvp_l1_far[16], mvp_l1_near[16];
+    float mvp_l0_far[16], mvp_l0_near[16];
+    float planes_l1_far[6][4], planes_l1_near[6][4];
+    float planes_l0_far[6][4], planes_l0_near[6][4];
+    build_mvp_band(mvp_l1_far, aspect, g_cam_x, g_cam_y, g_cam_z, 20.0f, 560.0f);
+    build_mvp_band(mvp_l1_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.12f, 32.0f);
+    build_mvp_band(mvp_l0_far, aspect, g_cam_x, g_cam_y, g_cam_z, 16.0f, 96.0f);
+    build_mvp_band(mvp_l0_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.12f, 32.0f);
+    extract_frustum_planes(mvp_l1_far, planes_l1_far);
+    extract_frustum_planes(mvp_l1_near, planes_l1_near);
+    extract_frustum_planes(mvp_l0_far, planes_l0_far);
+    extract_frustum_planes(mvp_l0_near, planes_l0_near);
+
+    if (g_active_chunk_dirty) {
+        static const int touch_dirs[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        for (int ti = 0; ti < 6; ti++) {
+            int ts = neighbor_slot_at_offset(touch_dirs[ti][0], touch_dirs[ti][1], touch_dirs[ti][2]);
+            if (ts >= 0) g_nb_vbo_dirty[ts] = 1;
+        }
+        g_active_chunk_dirty = 0;
+    }
+    rebuild_dirty_neighbors(planes_l0_near);
+
+    // Layer-1 far pass
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp_l1_far);
+    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
     glUniform2f(g_u_fog_params, fog_start, 280.0f);
     glUniform1f(g_u_fog_max, fog_max);
-
-    if (g_band1_cnt > 0) {
-        draw_vert_buffer(g_vbo_band1, g_band1_cnt);
+    if (g_band1_l1_cnt > 0) {
+        draw_gpu_mesh(&g_band1_l1_mesh, g_vbo_band1, g_band1_l0_cnt,
+                      g_band1_l1_cnt, FBW_PASS_L1_FAR);
     }
+    draw_l1_inward_nodes(planes_l1_far, FBW_PASS_L1_FAR);
 
-    for (int nb = 0; nb < MAX_NEIGHBORS; nb++) {
-        if (!g_neighbor_valid[nb] || g_nb_vcnt[nb] <= 0) continue;
-        float nx0 = (float)(g_neighbor_dx[nb] * 16);
-        float ny0 = (float)(g_neighbor_dy[nb] * 16);
-        float nz0 = (float)(g_neighbor_dz[nb] * 16);
-        if (aabb_in_frustum(planes, nx0, ny0, nz0, nx0 + 16.0f, ny0 + 16.0f, nz0 + 16.0f)) {
-            draw_vert_buffer(g_nb_vbos[nb], g_nb_vcnt[nb]);
-        }
+    // Layer-1 near pass (clear depth, draw complete geometry closer than 32)
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp_l1_near);
+    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
+    glUniform2f(g_u_fog_params, fog_start, 280.0f);
+    glUniform1f(g_u_fog_max, fog_max);
+    if (g_band1_l1_cnt > 0) {
+        draw_gpu_mesh(&g_band1_l1_mesh, g_vbo_band1, g_band1_l0_cnt,
+                      g_band1_l1_cnt, FBW_PASS_L1_NEAR);
     }
+    draw_l1_inward_nodes(planes_l1_near, FBW_PASS_L1_NEAR);
 
-    for (int si = 0; si < MAX_INWARD_SLOTS; si++) {
-        if (!g_inward_valid[si] || g_inw_vcnt[si] <= 0) continue;
-        float bx0 = (float)g_inward_bx[si];
-        float by0 = (float)g_inward_by[si];
-        float bz0 = (float)g_inward_bz[si];
-        if (aabb_in_frustum(planes, bx0, by0, bz0, bx0 + 1.0f, by0 + 1.0f, bz0 + 1.0f)) {
-            draw_vert_buffer(g_inw_vbos[si], g_inw_vcnt[si]);
-        }
+    // 5. Layer-0 / active neighborhood band: far pass (near 16 / far 96)
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp_l0_far);
+    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
+    glUniform2f(g_u_fog_params, fog_start, 280.0f);
+    glUniform1f(g_u_fog_max, fog_max);
+    if (g_band1_l0_cnt > 0) {
+        draw_gpu_mesh(&g_band1_l0_mesh, g_vbo_band1, 0, g_band1_l0_cnt, FBW_PASS_L0_FAR);
     }
+    draw_neighbor_nodes(mvp_l0_far, planes_l0_far, FBW_PASS_L0_FAR, lp_buf);
+    draw_l0_inward_nodes(planes_l0_far, FBW_PASS_L0_FAR);
 
-    if (g_parent_valid[0]) {
-        float l1ox = -(float)g_parent_bx[0] * 16.0f;
-        float l1oy = -(float)g_parent_by[0] * 16.0f;
-        float l1oz = -(float)g_parent_bz[0] * 16.0f;
-        for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
-            if (!g_l1_inward_valid[si] || g_l1_inw_vcnt[si] <= 0 ||
-                is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
-                continue;
-            }
-            float bx0 = l1ox + (float)g_l1_inward_bx[si] * 16.0f;
-            float by0 = l1oy + (float)g_l1_inward_by[si] * 16.0f;
-            float bz0 = l1oz + (float)g_l1_inward_bz[si] * 16.0f;
-            if (aabb_in_frustum(planes, bx0, by0, bz0, bx0 + 16.0f, by0 + 16.0f, bz0 + 16.0f)) {
-                draw_vert_buffer(g_l1_inw_vbos[si], g_l1_inw_vcnt[si]);
-            }
-        }
+    // Layer-0 near pass (near 0.12 / far 32) + dynamic in near projection
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp_l0_near);
+    glUniform3f(g_u_cam, g_cam_x, g_cam_y, g_cam_z);
+    glUniform2f(g_u_fog_params, fog_start, 280.0f);
+    glUniform1f(g_u_fog_max, fog_max);
+    if (g_band1_l0_cnt > 0) {
+        draw_gpu_mesh(&g_band1_l0_mesh, g_vbo_band1, 0, g_band1_l0_cnt, FBW_PASS_L0_NEAR);
     }
+    draw_neighbor_nodes(mvp_l0_near, planes_l0_near, FBW_PASS_L0_NEAR, lp_buf);
+    draw_l0_inward_nodes(planes_l0_near, FBW_PASS_L0_NEAR);
 
-    build_dynamic_verts(planes);
+    long long t_dyn0 = fbw_now_us();
+    build_dynamic_verts(planes_l0_near);
     if (g_dyn_vert_cnt > 0) {
-        glBindBuffer(GL_ARRAY_BUFFER, g_vbo_dyn);
+        fbw_upload_data(g_vbo_dyn, g_dyn_verts,
+                        g_dyn_vert_cnt * (int)sizeof(FbwVert), GL_STREAM_DRAW);
         g_bound_vbo = g_vbo_dyn;
-        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_dyn_vert_cnt * sizeof(FbwVert)),
-                     g_dyn_verts, GL_STREAM_DRAW);
+        g_bound_vbo_off = 0;
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)0);
         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(FbwVert), (const void *)12);
         glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(FbwVert), (const void *)28);
         glDrawArrays(GL_TRIANGLES, 0, g_dyn_vert_cnt);
+        stat_draw_arrays(FBW_PASS_DYN, g_dyn_vert_cnt);
     }
+    g_stats.t_dynamic_us = (int)(fbw_now_us() - t_dyn0);
 
     // 5. Cleanly restore OpenGL state expected by rawdraw CNFGOGL.c
     glDisableVertexAttribArray(2);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     g_bound_vbo = 0;
+    g_bound_vbo_off = -1;
+    g_bound_ibo = 0;
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(0);
+    stat_end_frame(t_render0);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_debug_query(FbwGlDebugStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->abi = FBW_GL_DEBUG_ABI;
+    out->depth_bits = g_stats.depth_bits;
+    out->shader_highp = g_stats.shader_highp;
+    out->gl_ready = g_gl_ready;
+    out->frame_index = g_stats.frame_index;
+    out->draw_calls = g_stats.draw_calls;
+    out->draw_vertices = g_stats.draw_vertices;
+    out->draw_triangles = g_stats.draw_triangles;
+    out->draw_elements_calls = g_stats.draw_elements_calls;
+    out->upload_bytes = g_stats.upload_bytes;
+    out->upload_calls = g_stats.upload_calls;
+    out->buffer_data_calls = g_stats.buffer_data_calls;
+    out->buffer_subdata_calls = g_stats.buffer_subdata_calls;
+    for (int i = 0; i < FBW_PASS_COUNT; i++) {
+        out->pass_calls[i] = g_stats.pass_calls[i];
+        out->pass_vertices[i] = g_stats.pass_vertices[i];
+    }
+    out->t_rebuild_us = g_stats.t_rebuild_us;
+    out->t_dynamic_us = g_stats.t_dynamic_us;
+    out->t_upload_us = g_stats.t_upload_us;
+    out->t_render_us = g_stats.t_render_us;
+    out->lifetime_frames = g_stats.lifetime_frames;
+    out->t_render_max_us = g_stats.t_render_max_us;
+    out->t_render_avg_us = g_stats.lifetime_frames > 0
+        ? (int)(g_stats.t_render_total_us / g_stats.lifetime_frames) : 0;
+    out->mesh_builds = g_stats.mesh_builds;
+    out->mesh_verts_emitted = g_stats.mesh_verts_emitted;
+    out->mesh_quads_emitted = g_stats.mesh_quads_emitted;
+    out->gl_buffer_data_total = g_stats.gl_buffer_data_total;
+    out->gl_buffer_subdata_total = g_stats.gl_buffer_subdata_total;
+    out->upload_bytes_total = g_stats.upload_bytes_total;
+    out->index_mode = g_slab_cnt > 0 ? 1 : 0;
+    out->slab_bytes_used = g_slab_quads_used * FBW_BYTES_PER_QUAD;
+    out->slab_bytes_total = g_slab_quads_total * FBW_BYTES_PER_QUAD;
+    out->slabs = g_slab_cnt;
+    out->l0_shell_verts = g_band1_cnt;
+    out->l1_shell_verts = g_band1_l1_cnt;
+    out->band2_verts = g_band2_cnt;
+    out->band3_verts = g_band3_cnt;
+    int nb_valid = 0, nb_geo = 0, nb_dirty = 0;
+    for (int i = 0; i < MAX_NEIGHBORS; i++) {
+        if (g_neighbor_valid[i]) nb_valid++;
+        if (g_neighbor_valid[i] && g_nb_vcnt[i] > 0) nb_geo++;
+        if (g_nb_vbo_dirty[i]) nb_dirty++;
+    }
+    out->neighbor_valid = nb_valid;
+    out->neighbor_with_geo = nb_geo;
+    out->neighbor_dirty = nb_dirty;
+    int iw_valid = 0, iw_grid = 0, iw_dirty = 0, iw_geo = 0;
+    for (int i = 0; i < MAX_INWARD_SLOTS; i++) {
+        if (g_inward_valid[i]) iw_valid++;
+        if (g_inw_grid_on[i]) iw_grid++;
+        if (g_inw_vbo_dirty[i]) iw_dirty++;
+        if (g_inward_valid[i] && g_inw_vcnt[i] > 0) iw_geo++;
+    }
+    out->inward_valid = iw_valid;
+    out->inward_grid_on = iw_grid;
+    out->inward_dirty = iw_dirty;
+    out->inward_with_geo = iw_geo;
+    int l1_valid = 0, l1_grid = 0, l1_dirty = 0, l1_geo = 0;
+    for (int i = 0; i < MAX_L1_INWARD_SLOTS; i++) {
+        if (g_l1_inward_valid[i]) l1_valid++;
+        if (g_l1_inw_grid_on[i]) l1_grid++;
+        if (g_l1_inw_vbo_dirty[i]) l1_dirty++;
+        if (g_l1_inward_valid[i] && g_l1_inw_vcnt[i] > 0) l1_geo++;
+    }
+    out->l1_inward_valid = l1_valid;
+    out->l1_inward_grid_on = l1_grid;
+    out->l1_inward_dirty = l1_dirty;
+    out->l1_inward_with_geo = l1_geo;
+    out->dynamic_verts = g_dyn_vert_cnt;
+    out->lights = g_light_cnt;
+    out->entities = g_ent_cnt;
+    if (g_gl_ready) {
+        GLint ab = -1, eb = -1, prog = -1, dt = -1, dm = -1, cf = -1, bl = -1;
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &ab);
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &eb);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+        glGetIntegerv(GL_DEPTH_TEST, &dt);
+        glGetIntegerv(GL_DEPTH_WRITEMASK, &dm);
+        glGetIntegerv(GL_CULL_FACE, &cf);
+        glGetIntegerv(GL_BLEND, &bl);
+        GLint a2v = 0;
+        glGetVertexAttribiv(2, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a2v);
+        out->gl_state_array_buffer = (int)ab;
+        out->gl_state_element_buffer = (int)eb;
+        out->gl_state_program = (int)prog;
+        out->gl_state_depth_test = (int)dt;
+        out->gl_state_depth_mask = (int)dm;
+        out->gl_state_cull_face = (int)cf;
+        out->gl_state_blend = (int)bl;
+        out->gl_state_attrib2 = (int)a2v;
+        out->gl_state_handshake_ok = (ab == 0 && eb == 0 && prog == 0 && dt == 0 && dm == 0 &&
+                                      cf == 0 && bl == 1 && a2v == 0) ? 1 : 0;
+    }
+}
+
+FBW_VIS_DEFAULT void fbw_gl_debug_reset(void) {
+    g_stats.lifetime_frames = 0;
+    g_stats.t_render_max_us = 0;
+    g_stats.t_render_total_us = 0;
+    g_stats.mesh_builds = 0;
+    g_stats.mesh_verts_emitted = 0;
+    g_stats.mesh_quads_emitted = 0;
+    g_stats.gl_buffer_data_total = 0;
+    g_stats.gl_buffer_subdata_total = 0;
+    g_stats.upload_bytes_total = 0;
 }

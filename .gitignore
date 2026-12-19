@@ -26,5 +26,8 @@ AndroidManifest.xml
 # Bundle output (device-local)
 bundle-android.txt
 
+# Headless FBW preview captures
+fbw_preview_out/
+
 # Patch files — do not host on GitHub
 *.patch

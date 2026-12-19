@@ -1,0 +1,7 @@
+# Verify loading an active run save: screen should be PLAY with run HUD.
+tick 2
+state
+capture fbw_preview_out/load_run_active_play.png
+tap 600 25
+tick 2
+capture fbw_preview_out/load_run_active_pause.png

@@ -1,0 +1,106 @@
+# rewrite_shrink_grow_cycles.txt — Phase 0 baseline repro corpus.
+# Repeated shrink/grow cycles across depth 0/1/2 and negative space depths,
+# capturing the frame right after each transition (no blank/hole/partial frame).
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_shrink_grow_cycles.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+tick 8
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_00_start.png
+
+# --- Space -> shrink into Ying Planet -> tutorial (depth 0) ---
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -12 0
+tick 5
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_01_space_before_shrink.png
+
+shrink 8 7 8 25 1
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_02_shrink_to_tutorial_t2.png
+tick 6
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_03_shrink_to_tutorial_settled.png
+
+# --- Depth 0 -> depth 1 (Black Cube at 8,3,9) -> depth 2 ---
+pose 8.5 3.2 5.2 90 -4 0
+tick 5
+shrink 8 3 9 20 1
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_04_shrink_to_depth1_t2.png
+tick 6
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_05_depth1_settled.png
+
+pose 8.5 3.2 5.2 90 -4 0
+tick 4
+shrink 8 3 9 20 1
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_06_shrink_to_depth2_t2.png
+tick 6
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_07_depth2_settled.png
+
+# --- Grow back out: depth 2 -> 1 -> 0 -> -1 Outer Space -> -2 -> -3 ---
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_08_grow_to_depth1_t2.png
+tick 5
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_09_grow_depth1_settled.png
+
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_10_grow_to_depth0_t2.png
+tick 5
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_11_grow_depth0_settled.png
+
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_12_grow_to_space_t2.png
+tick 5
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_13_grow_space_settled.png
+
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_14_grow_neg2_t2.png
+tick 5
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_15_grow_neg2_settled.png
+
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_16_grow_neg3_t2.png
+tick 5
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_17_grow_neg3_settled.png
+
+# --- Space -> shrink -> grow again (second cycle, fresh space frame) ---
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -12 0
+tick 4
+state
+shrink 8 7 8 25 1
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_18_space_shrink2_t2.png
+tick 6
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_19_space_shrink2_settled.png
+
+growout
+tick 2
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_20_grow_back_space_t2.png
+tick 6
+state
+capture fbw_preview_out/rewrite_cycles_{w}x{h}_d{depthbits}_21_grow_back_space_settled.png
+
+stats

@@ -1,0 +1,41 @@
+# Tour scenario for the headless FBW preview.
+# Run from the repository root:
+#   tools/fbw_preview/fbw_preview.sh --script tools/fbw_preview/scenarios/tour.txt
+
+# Let the first frame stream chunks and settle the tutorial view.
+tick 12
+state
+capture fbw_preview_out/tour_play.png
+
+# Open the pause menu via the top-right MENU button.
+tap 1227 32 0
+tick 2
+state
+capture fbw_preview_out/tour_pause.png
+
+# Resume via the RESUME GAME button (modal at x=250..1030, y=70..650).
+tap 400 130 0
+tick 1
+state
+
+# Drag on the look area to rotate the camera, then release.
+down 700 300 1
+move 780 280 1
+tick 2
+up 780 280 1
+state
+
+# Explicit pose: px py pz yaw pitch roll (world units, degrees).
+pose 8.5 3.2 5.2 0 -10 0
+tick 6
+state
+capture fbw_preview_out/tour_pose.png
+
+# UI editor overlay and the F4 marker compendium.
+screen 14
+tick 2
+capture fbw_preview_out/tour_editor.png
+screen 9
+tick 2
+capture fbw_preview_out/tour_info4.png
+screen 1

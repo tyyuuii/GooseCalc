@@ -1,0 +1,76 @@
+# Research audit scenario: capture every FBW screen/modal at 1280x720.
+# Run from repo root:
+#   tools/fbw_preview/fbw_preview.sh --script tools/fbw_preview/scenarios/research_screens.txt
+
+tick 12
+state
+capture fbw_preview_out/research_play.png
+
+screen 0
+tick 2
+state
+capture fbw_preview_out/research_title.png
+
+screen 1
+tick 2
+capture fbw_preview_out/research_play2.png
+
+screen 2
+tick 2
+capture fbw_preview_out/research_buy.png
+
+screen 3
+tick 2
+capture fbw_preview_out/research_sell.png
+
+screen 4
+tick 2
+capture fbw_preview_out/research_black_market.png
+
+screen 5
+tick 2
+state
+capture fbw_preview_out/research_pause.png
+
+screen 6
+tick 2
+capture fbw_preview_out/research_info_f1.png
+
+screen 7
+tick 2
+capture fbw_preview_out/research_info_f2.png
+
+screen 8
+tick 2
+capture fbw_preview_out/research_info_f3.png
+
+screen 9
+tick 2
+capture fbw_preview_out/research_info_f4.png
+
+screen 10
+tick 2
+capture fbw_preview_out/research_info_f5.png
+
+screen 11
+tick 2
+capture fbw_preview_out/research_tome.png
+
+screen 12
+tick 2
+capture fbw_preview_out/research_victory.png
+
+screen 13
+tick 2
+capture fbw_preview_out/research_upgrade.png
+
+screen 14
+tick 2
+capture fbw_preview_out/research_ui_editor.png
+
+screen 15
+tick 2
+capture fbw_preview_out/research_arcade.png
+
+screen 1
+tick 2

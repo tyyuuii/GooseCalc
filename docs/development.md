@@ -27,6 +27,25 @@ goose format --check src/calc_*.goose
 goose check src/calc_main.goose
 ```
 
+## Headless FBW Visual Preview (Termux)
+
+To inspect Fractal Block World rendering without opening the Android UI, build
+and run the headless EGL preview tool (uses the real GPU, `fbw_gl.c`, and the
+real Goose FBW modules; see [tools/fbw_preview/README.md](../tools/fbw_preview/README.md)):
+
+```bash
+tools/fbw_preview/fbw_preview.sh --out fbw_preview_out/play.png --frames 12
+tools/fbw_preview/fbw_preview.sh --script tools/fbw_preview/scenarios/tour.txt
+python3 tools/fbw_preview/contact_sheet.py fbw_preview_out/tour_sheet.png \
+  fbw_preview_out/tour_play.png fbw_preview_out/tour_pause.png \
+  fbw_preview_out/tour_pose.png fbw_preview_out/tour_editor.png \
+  fbw_preview_out/tour_info4.png
+```
+
+Screenshots are deterministic (mock clock) and can be loaded with `--load
+save.bin`; scenario scripts support taps/drags, pose changes, screen ids, and
+multiple captures. Outputs under `fbw_preview_out/` are gitignored.
+
 ## Adding a New Goose Module
 
 1. Create `src/calc_*.goose` (or `src/fbw_*.goose`).

@@ -1,0 +1,4 @@
+# Verify loading a summary-pending save opens SCREEN_RUN_SUMMARY directly.
+tick 2
+state
+capture fbw_preview_out/load_summary_screen.png

@@ -41,6 +41,81 @@ void fbw_gl_push_beam(int active, int x1_mm, int y1_mm, int z1_mm,
 // Render 3D scene and cleanly restore GL state for CNFG 2D HUD overlay
 void fbw_gl_render_3d(void);
 
+// Debug/observability API for preview tooling and on-device diagnostics.
+// Pure C (not part of the Goose FFI); gameplay never reads these values.
+#define FBW_GL_DEBUG_ABI 1
+#define FBW_GL_PASS_COUNT 10
+// Pass indices: 0 sky, 1 macro3_far, 2 macro3_near, 3 macro2_far,
+// 4 macro2_near, 5 l1_far, 6 l1_near, 7 l0_far, 8 l0_near, 9 dynamic
+typedef struct {
+    int abi;
+    int depth_bits;        // GL_DEPTH_BITS of the live context
+    int shader_highp;      // 1 = FBW_HP highp path, 0 = mediump fallback
+    int gl_ready;
+    // Per-frame counters (reset at the start of each render_3d)
+    int frame_index;
+    int draw_calls;
+    int draw_vertices;
+    int draw_triangles;
+    int draw_elements_calls;
+    int upload_bytes;
+    int upload_calls;
+    int buffer_data_calls;
+    int buffer_subdata_calls;
+    int pass_calls[FBW_GL_PASS_COUNT];
+    int pass_vertices[FBW_GL_PASS_COUNT];
+    int t_rebuild_us;      // scene rebuild + upload inside render_3d
+    int t_dynamic_us;      // dynamic geometry build/upload
+    int t_upload_us;       // accumulated GL upload call time
+    int t_render_us;       // total render_3d wall time
+    // Lifetime statistics
+    int lifetime_frames;
+    int t_render_max_us;
+    int t_render_avg_us;
+    int mesh_builds;
+    int mesh_verts_emitted;
+    int mesh_quads_emitted;
+    int gl_buffer_data_total;
+    int gl_buffer_subdata_total;
+    int upload_bytes_total;
+    // Resident renderer state snapshot
+    int l0_shell_verts;
+    int l1_shell_verts;
+    int band2_verts;
+    int band3_verts;
+    int neighbor_valid;
+    int neighbor_with_geo;
+    int neighbor_dirty;
+    int inward_valid;
+    int inward_grid_on;
+    int inward_dirty;
+    int inward_with_geo;
+    int l1_inward_valid;
+    int l1_inward_grid_on;
+    int l1_inward_dirty;
+    int l1_inward_with_geo;
+    int dynamic_verts;
+    int lights;
+    int entities;
+    int index_mode;        // 0 legacy unindexed VBOs, 1 indexed arena
+    int slab_bytes_used;
+    int slab_bytes_total;
+    int slabs;
+    // GL state after render_3d (rawdraw CNFG 2D handshake check; queried live)
+    int gl_state_array_buffer;
+    int gl_state_element_buffer;
+    int gl_state_program;
+    int gl_state_depth_test;
+    int gl_state_depth_mask;
+    int gl_state_cull_face;
+    int gl_state_blend;
+    int gl_state_attrib2;
+    int gl_state_handshake_ok;
+} FbwGlDebugStats;
+
+void fbw_gl_debug_query(FbwGlDebugStats *out);
+void fbw_gl_debug_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

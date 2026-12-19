@@ -665,7 +665,7 @@ __attribute__((visibility("default"))) int fbw_bgm_is_playing(void) {
 
 __attribute__((visibility("default"))) void fbw_sound_fx(int kind) {
     if (!g_sound_ready) return;
-    if (kind <= 0 || kind >= SFX_COUNT) return;
+    if (kind < 0 || kind >= SFX_COUNT) return;
     if (g_sl_queue) {
         (*g_sl_queue)->Clear(g_sl_queue);
         (*g_sl_queue)->Enqueue(g_sl_queue, g_sfx_pcm[kind], (SLuint32)(g_sfx_len[kind] * (int)sizeof(short)));
@@ -948,6 +948,7 @@ static char g_text_buf[640];
 static int draw_char_bmp(int x, int y, int scale, char c) {
     unsigned char ch = (unsigned char)c;
     if (ch > 127) return 3 * scale;             // non-ASCII: skip
+    if (ch == ' ') return 4 * scale;            // explicit word space (4 cells)
     const unsigned char *glyph = font8x8_basic[ch];
     int maxcol = -1;
     for (int row = 0; row < 8; row++) {
@@ -981,6 +982,7 @@ static int text_width_bmp(const char *s, int scale) {
         unsigned char ch = (unsigned char)*s;
         if (ch == '\n') break;                  // width = first line only
         if (ch > 127) { w += 3 * scale; continue; }
+        if (ch == ' ') { w += 4 * scale; continue; }
         const unsigned char *glyph = font8x8_basic[ch];
         int maxcol = -1;
         for (int row = 0; row < 8; row++) {

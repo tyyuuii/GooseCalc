@@ -1,0 +1,19 @@
+# Integrated 1280x720 tap flow: pause -> start descent -> run HUD -> pause/run -> abandon -> confirm -> populated summary.
+tick 12
+screen 5
+tick 2
+capture fbw_preview_out/flow_pause_free.png
+tap 830 377
+tick 3
+state
+capture fbw_preview_out/flow_run_play.png
+tap 1220 25
+tick 2
+capture fbw_preview_out/flow_pause_run.png
+tap 835 377
+tick 2
+capture fbw_preview_out/flow_abandon_confirm.png
+tap 420 620
+tick 2
+state
+capture fbw_preview_out/flow_summary_populated.png

@@ -1,0 +1,40 @@
+# Integrated 640x360 tap flow: pause -> start descent -> run HUD -> pause/run -> map -> meta -> abandon -> confirm -> populated summary.
+tick 12
+screen 5
+tick 2
+capture fbw_preview_out/flow_small_pause_free.png
+tap 480 276
+tick 3
+state
+capture fbw_preview_out/flow_small_run_play.png
+tap 600 25
+tick 2
+capture fbw_preview_out/flow_small_pause_run.png
+tap 180 276
+tick 2
+capture fbw_preview_out/flow_small_run_map_active.png
+tap 180 300
+tick 2
+capture fbw_preview_out/flow_small_map_to_meta.png
+tap 450 300
+tick 2
+capture fbw_preview_out/flow_small_meta_close_play.png
+tap 600 25
+tick 2
+tap 430 276
+tick 2
+capture fbw_preview_out/flow_small_abandon_confirm.png
+tap 180 300
+tick 2
+state
+capture fbw_preview_out/flow_small_summary_populated.png
+tap 300 300
+tick 2
+capture fbw_preview_out/flow_small_summary_meta.png
+tap 450 300
+tick 2
+capture fbw_preview_out/flow_small_back_summary.png
+tap 430 260
+tick 2
+state
+capture fbw_preview_out/flow_small_freeplay.png

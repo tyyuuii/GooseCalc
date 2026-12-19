@@ -1,0 +1,64 @@
+# rewrite_camera_state_restore.txt — Phase 0 baseline repro corpus.
+# 3D world -> HUD -> modal screens -> back to 3D alternation at both
+# resolutions. Verifies the rawdraw CNFG 2D GL-state handshake fields in
+# renderer stats (handshake_ok=1) and captures HUD/modal layout around 3D.
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_camera_state_restore.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+tick 10
+pose 8.5 3.2 5.2 45 -10 0
+tick 8
+state
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_00_play.png
+
+# Pause menu after 3D
+screen 5
+tick 2
+state
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_01_pause.png
+screen 1
+tick 3
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_02_play_after_pause.png
+
+# Info / codex modal
+screen 9
+tick 2
+state
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_03_info.png
+screen 1
+tick 3
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_04_play_after_info.png
+
+# UI editor overlay
+screen 14
+tick 2
+state
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_05_editor.png
+screen 1
+tick 3
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_06_play_after_editor.png
+
+# Shop / modal overlay
+screen 2
+tick 2
+state
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_07_buy.png
+screen 1
+tick 3
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_08_play_after_buy.png
+
+# Turn 3D view and verify HUD still composites cleanly afterwards
+angles 120 -8 0
+tick 5
+state
+stats
+capture fbw_preview_out/rewrite_hud_{w}x{h}_d{depthbits}_09_play_turned.png
+
+stats

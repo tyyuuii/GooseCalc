@@ -1,0 +1,25 @@
+# Descent floor-7 Shrine guidance/map at 640x360.
+# Harness note: run with --load pointing at a seeded floor-7 Shrine save.
+tick 3
+state
+capture fbw_preview_out/descent_f7_shrine_640_play.png
+# MENU opens run pause
+tap 602 25
+tick 2
+capture fbw_preview_out/descent_f7_shrine_640_pause.png
+# DESCENT MAP button (run pause row 7 left)
+tap 180 276
+tick 2
+capture fbw_preview_out/descent_f7_shrine_640_map_p1.png
+# Cycle pages via body taps
+tap 320 160
+tick 2
+capture fbw_preview_out/descent_f7_shrine_640_map_p2.png
+tap 320 160
+tick 2
+capture fbw_preview_out/descent_f7_shrine_640_map_p3.png
+# CLOSE MAP footer button
+tap 400 300
+tick 2
+state
+capture fbw_preview_out/descent_f7_shrine_640_back_play.png

@@ -1,0 +1,36 @@
+# Render/LOD probe (c): near/far detail plus turning at 640x360.
+# Run from repo root (after the preview binary is rebuilt):
+#   /data/data/com.termux/files/usr/tmp/goosecalc_fbw_preview/fbw_preview \
+#     --width 640 --height 360 --script tools/fbw_preview/scenarios/render_lod_detail_640.txt
+
+pose 8.5 3.2 5.2 0 -10 0
+tick 14
+state
+capture fbw_preview_out/render_baseline_small_near_spawn.png
+
+# Turning at fixed pose (LOD residency check at small resolution).
+angles 60 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_small_turn_yaw060_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_small_turn_yaw060_settled.png
+
+angles 180 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_small_turn_yaw180_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_small_turn_yaw180_settled.png
+
+# Near-down and far views.
+pose 8.5 3.2 5.2 45 -55 0
+tick 8
+capture fbw_preview_out/render_baseline_small_near_down.png
+
+pose 8.5 10.0 5.2 45 -15 0
+tick 8
+capture fbw_preview_out/render_baseline_small_far_mid.png
+
+pose 8.5 14.5 5.2 0 -70 0
+tick 8
+capture fbw_preview_out/render_baseline_small_far_topdown.png
+state

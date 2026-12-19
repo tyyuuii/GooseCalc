@@ -1,0 +1,269 @@
+# rewrite_crossings_axes.txt — Phase 0 baseline repro corpus.
+# Same-depth chunk-boundary crossings in +X/-X/+Y/-Y/+Z/-Z at depth 0
+# (tutorial), depth -1 (Outer Space) and depth +1 (nested Ying Forest).
+# Each crossing starts from a fresh canonical frame via the gameplay path
+# (enterspace / shrink), stands just inside the boundary, captures "before",
+# calls the normal step_air_single_axis crossing, then captures "after".
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/rewrite_crossings_axes.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+tick 8
+stats
+
+# ======================= Depth 0: tutorial chunk =======================
+# +X
+tick 3
+pose 15.9 12.0 8.5 0 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pX_{w}x{h}_d{depthbits}_before.png
+cross 0 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pX_{w}x{h}_d{depthbits}_after.png
+# -X (fresh tutorial frame)
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 0.1 12.0 8.5 180 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nX_{w}x{h}_d{depthbits}_before.png
+cross 0 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nX_{w}x{h}_d{depthbits}_after.png
+# +Y
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 15.9 8.5 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pY_{w}x{h}_d{depthbits}_before.png
+cross 1 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pY_{w}x{h}_d{depthbits}_after.png
+# -Y
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 0.1 8.5 90 15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nY_{w}x{h}_d{depthbits}_before.png
+cross 1 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nY_{w}x{h}_d{depthbits}_after.png
+# +Z
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 12.0 15.9 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pZ_{w}x{h}_d{depthbits}_before.png
+cross 2 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_pZ_{w}x{h}_d{depthbits}_after.png
+# -Z
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 12.0 0.1 270 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nZ_{w}x{h}_d{depthbits}_before.png
+cross 2 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_d0_nZ_{w}x{h}_d{depthbits}_after.png
+
+# ======================= Depth -1: Outer Space =======================
+# +X
+enterspace 8 7 8
+pose 15.9 12.0 8.5 0 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pX_{w}x{h}_d{depthbits}_before.png
+cross 0 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pX_{w}x{h}_d{depthbits}_after.png
+# -X
+enterspace 8 7 8
+pose 0.1 12.0 8.5 180 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nX_{w}x{h}_d{depthbits}_before.png
+cross 0 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nX_{w}x{h}_d{depthbits}_after.png
+# +Y
+enterspace 8 7 8
+pose 8.5 15.9 8.5 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pY_{w}x{h}_d{depthbits}_before.png
+cross 1 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pY_{w}x{h}_d{depthbits}_after.png
+# -Y
+enterspace 8 7 8
+pose 8.5 0.1 8.5 90 15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nY_{w}x{h}_d{depthbits}_before.png
+cross 1 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nY_{w}x{h}_d{depthbits}_after.png
+# +Z
+enterspace 8 7 8
+pose 8.5 12.0 15.9 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pZ_{w}x{h}_d{depthbits}_before.png
+cross 2 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_pZ_{w}x{h}_d{depthbits}_after.png
+# -Z
+enterspace 8 7 8
+pose 8.5 12.0 0.1 270 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nZ_{w}x{h}_d{depthbits}_before.png
+cross 2 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dm1_nZ_{w}x{h}_d{depthbits}_after.png
+
+# ======================= Depth +1: nested Ying Forest =======================
+# +X
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 15.9 12.0 8.5 0 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pX_{w}x{h}_d{depthbits}_before.png
+cross 0 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pX_{w}x{h}_d{depthbits}_after.png
+# -X
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 0.1 12.0 8.5 180 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nX_{w}x{h}_d{depthbits}_before.png
+cross 0 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nX_{w}x{h}_d{depthbits}_after.png
+# +Y
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 8.5 15.9 8.5 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pY_{w}x{h}_d{depthbits}_before.png
+cross 1 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pY_{w}x{h}_d{depthbits}_after.png
+# -Y
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 8.5 0.1 8.5 90 15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nY_{w}x{h}_d{depthbits}_before.png
+cross 1 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nY_{w}x{h}_d{depthbits}_after.png
+# +Z
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 8.5 12.0 15.9 90 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pZ_{w}x{h}_d{depthbits}_before.png
+cross 2 1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_pZ_{w}x{h}_d{depthbits}_after.png
+# -Z
+enterspace 8 7 8
+pose 8.5 3.2 5.2 25 -10 0
+tick 3
+shrink 8 7 8 25 1
+tick 4
+pose 8.5 3.2 5.2 90 -4 0
+tick 3
+shrink 8 3 9 20 1
+tick 4
+pose 8.5 12.0 0.1 270 -15 0
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nZ_{w}x{h}_d{depthbits}_before.png
+cross 2 -1
+tick 4
+state
+capture fbw_preview_out/rewrite_cross_dp1_nZ_{w}x{h}_d{depthbits}_after.png
+
+stats

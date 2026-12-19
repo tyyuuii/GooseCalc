@@ -1,0 +1,47 @@
+# Render/LOD probe (a): fixed pose, camera turning in steps.
+# Exercises inward-detail LOD residency as the view direction changes.
+# Run from repo root (after the preview binary is rebuilt):
+#   /data/data/com.termux/files/usr/tmp/goosecalc_fbw_preview/fbw_preview \
+#     --width 1280 --height 720 --script tools/fbw_preview/scenarios/render_lod_turn_1280.txt
+
+# Settle initial chunk streaming near the spawn pose.
+pose 8.5 3.2 5.2 0 -10 0
+tick 14
+state
+capture fbw_preview_out/render_baseline_turn_yaw000_settled.png
+
+# Yaw +60: capture immediately after one tick (churn/pop-in probe) and after settling.
+angles 60 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_turn_yaw060_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_turn_yaw060_settled.png
+
+# Yaw +120.
+angles 120 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_turn_yaw120_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_turn_yaw120_settled.png
+
+# Yaw +180 (opposite view; candidate set fully changes).
+angles 180 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_turn_yaw180_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_turn_yaw180_settled.png
+
+# Yaw +270.
+angles 270 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_turn_yaw270_t1.png
+tick 5
+capture fbw_preview_out/render_baseline_turn_yaw270_settled.png
+
+# Sweep back to 0 degrees to check reselection stability on return.
+angles 0 -10 0
+tick 1
+capture fbw_preview_out/render_baseline_turn_yaw000_t1.png
+tick 5
+state
+capture fbw_preview_out/render_baseline_turn_yaw000_return.png
