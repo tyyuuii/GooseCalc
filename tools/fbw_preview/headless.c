@@ -40,6 +40,11 @@ static int g_depth_bits_actual = 0;
 static int g_depth_egl_actual = 0;
 static int g_depth_mode_emu16 = 0;
 static int g_depth_probe_bits = 0;
+// Parsed from the live context for preview script assertions (E0 will add the
+// negotiated profile fields to FbwGlDebugStats; R0 only observes the string).
+static int g_gles_major = 0;
+static int g_gles_minor = 0;
+static int g_gles_profile = -1;
 static int g_print_stats = 0;
 static FILE *g_stats_csv = NULL;
 
@@ -520,6 +525,18 @@ static int egl_setup(int w, int h) {
             return 0;
         }
     }
+    {
+        const char *gver = (const char *)glGetString(GL_VERSION);
+        g_gles_major = 0;
+        g_gles_minor = 0;
+        g_gles_profile = -1;
+        if (gver && sscanf(gver, "OpenGL ES %d.%d", &g_gles_major, &g_gles_minor) == 2) {
+            if (g_gles_major < 3) g_gles_profile = 0;
+            else if (g_gles_minor >= 2) g_gles_profile = 3;
+            else if (g_gles_minor == 1) g_gles_profile = 2;
+            else g_gles_profile = 1;
+        }
+    }
     if (g_verbose) {
         fprintf(stderr, "GL: %s | %s | %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
     }
@@ -770,7 +787,13 @@ static void print_stats(const char *tag) {
             "bufdata_total=%d bufsub_total=%d upload_total=%d "
             "index_mode=%d slab_used=%d slab_total=%d slabs=%d "
             "handshake_ok=%d gl_state=[ab=%d eb=%d prog=%d dt=%d dm=%d cull=%d blend=%d a2=%d] "
-            "passes=[sky=%d/%d m3f=%d/%d m3n=%d/%d m2f=%d/%d m2n=%d/%d l1f=%d/%d l1n=%d/%d l0f=%d/%d l0n=%d/%d dyn=%d/%d]\n",
+            "passes=[sky=%d/%d m3f=%d/%d m3n=%d/%d m2f=%d/%d m2n=%d/%d l1f=%d/%d l1n=%d/%d l0f=%d/%d l0n=%d/%d dyn=%d/%d] "
+            "r0=[abi=%d live_handles=%d staged=%d committed=%d rej=%d/%d/%d/%d obsolete=%d "
+            "worker=%d/%d/%d asset_bytes=%d alloc_stalls=%d bundles=%d/%d/%d/%d "
+            "gen=[draw=%d build=%d req=%d ready=%d swaps=%d cancel=%d] retire_waits=%d "
+            "invariants=[bundle=%d holepass=%d holemiss=%d prevmiss=%d] slot_scans=%d "
+            "legacy_vbo_uploads=%d cross=[commits=%d builds=%d] transforms=%d] "
+            "gles=%d.%d profile=%d\n",
             tag,
             s.depth_bits, g_depth_probe_bits, g_depth_mode_emu16, s.shader_highp,
             s.frame_index, s.draw_calls, s.draw_vertices,
@@ -794,7 +817,18 @@ static void print_stats(const char *tag) {
             s.pass_calls[2], s.pass_vertices[2], s.pass_calls[3], s.pass_vertices[3],
             s.pass_calls[4], s.pass_vertices[4], s.pass_calls[5], s.pass_vertices[5],
             s.pass_calls[6], s.pass_vertices[6], s.pass_calls[7], s.pass_vertices[7],
-            s.pass_calls[8], s.pass_vertices[8], s.pass_calls[9], s.pass_vertices[9]);
+            s.pass_calls[8], s.pass_vertices[8], s.pass_calls[9], s.pass_vertices[9],
+            s.abi, s.live_handles, s.staged_snapshots, s.committed_snapshots,
+            s.rejected_pushes, s.rejected_commits, s.rejected_binds, s.rejected_destroys,
+            s.obsolete_assets, s.worker_queued, s.worker_running, s.worker_dropped,
+            s.asset_bytes, s.alloc_stalls, s.bundles_desired, s.bundles_waiting,
+            s.bundles_published, s.bundles_swapped,
+            s.draw_generation, s.building_generation, s.generation_required,
+            s.generation_ready, s.generation_swap_count, s.generation_cancelled,
+            s.retire_waits, s.bundle_invariant_violations, s.hole_preview_pass_mismatches,
+            s.hole_without_preview_draws, s.preview_without_hole_draws, s.slot_scans,
+            s.legacy_vbo_uploads, s.snapshot_commits_on_cross, s.mesh_builds_on_cross,
+            s.transform_updates, g_gles_major, g_gles_minor, g_gles_profile);
 }
 
 static void stats_csv_open(const char *path) {
@@ -805,7 +839,16 @@ static void stats_csv_open(const char *path) {
             "rebuild_us,dyn_us,upload_us,render_us,"
             "l0_shell,l1_shell,b2,b3,nb_valid,nb_geo,nb_dirty,"
             "inw_valid,inw_grid,inw_dirty,l1_inw_grid,l1_inw_dirty,"
-            "mesh_builds,mesh_quads,depth_bits,highp,index_mode,slab_used,slab_total\n");
+            "mesh_builds,mesh_quads,depth_bits,highp,index_mode,slab_used,slab_total,"
+            "abi,live_handles,staged_snapshots,committed_snapshots,"
+            "rejected_pushes,rejected_commits,rejected_binds,rejected_destroys,"
+            "obsolete_assets,worker_queued,worker_running,worker_dropped,asset_bytes,"
+            "alloc_stalls,bundles_desired,bundles_waiting,bundles_published,bundles_swapped,"
+            "draw_generation,building_generation,generation_required,generation_ready,"
+            "generation_swap_count,generation_cancelled,retire_waits,"
+            "bundle_invariant_violations,hole_preview_pass_mismatches,"
+            "hole_without_preview_draws,preview_without_hole_draws,slot_scans,"
+            "legacy_vbo_uploads,snapshot_commits_on_cross,mesh_builds_on_cross,transform_updates\n");
 }
 
 static void stats_csv_row(void) {
@@ -814,7 +857,9 @@ static void stats_csv_row(void) {
     fbw_gl_debug_query(&s);
     fprintf(g_stats_csv,
             "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
-            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
             s.frame_index, s.draw_calls, s.draw_vertices, s.draw_triangles, s.draw_elements_calls,
             s.upload_bytes, s.upload_calls, s.buffer_data_calls, s.buffer_subdata_calls,
             s.t_rebuild_us, s.t_dynamic_us, s.t_upload_us, s.t_render_us,
@@ -822,11 +867,285 @@ static void stats_csv_row(void) {
             s.neighbor_valid, s.neighbor_with_geo, s.neighbor_dirty,
             s.inward_valid, s.inward_grid_on, s.inward_dirty, s.l1_inward_grid_on, s.l1_inward_dirty,
             s.mesh_builds, s.mesh_quads_emitted, s.depth_bits, s.shader_highp,
-            s.index_mode, s.slab_bytes_used, s.slab_bytes_total);
+            s.index_mode, s.slab_bytes_used, s.slab_bytes_total,
+            s.abi, s.live_handles, s.staged_snapshots, s.committed_snapshots,
+            s.rejected_pushes, s.rejected_commits, s.rejected_binds, s.rejected_destroys,
+            s.obsolete_assets, s.worker_queued, s.worker_running, s.worker_dropped,
+            s.asset_bytes, s.alloc_stalls, s.bundles_desired, s.bundles_waiting,
+            s.bundles_published, s.bundles_swapped,
+            s.draw_generation, s.building_generation, s.generation_required,
+            s.generation_ready, s.generation_swap_count, s.generation_cancelled,
+            s.retire_waits, s.bundle_invariant_violations, s.hole_preview_pass_mismatches,
+            s.hole_without_preview_draws, s.preview_without_hole_draws, s.slot_scans,
+            s.legacy_vbo_uploads, s.snapshot_commits_on_cross, s.mesh_builds_on_cross,
+            s.transform_updates);
 }
 
 static void stats_csv_close(void) {
     if (g_stats_csv) { fclose(g_stats_csv); g_stats_csv = NULL; }
+}
+
+// ---------------------------------------------------------------------------
+// R0 preview assertions: map stats field names to the debug ABI / preview
+// state, and evaluate `expect <field> <op> <value>` script lines (also accepts
+// `expect <field>=<value>`, `<field>>=<value>`, or bare truthy `<field>`).
+// ---------------------------------------------------------------------------
+static int stat_field_value(const char *name, long *out) {
+    if (!name || !out) return 0;
+    FbwGlDebugStats s;
+    fbw_gl_debug_query(&s);
+#define FBW_STAT_FIELD(n, v) \
+    do { if (strcmp(name, (n)) == 0) { *out = (long)(v); return 1; } } while (0)
+    // Existing preview/legacy stats (aliases match print_stats labels).
+    FBW_STAT_FIELD("abi", s.abi);
+    FBW_STAT_FIELD("depth_bits", s.depth_bits);
+    FBW_STAT_FIELD("depth_probe_bits", g_depth_probe_bits);
+    FBW_STAT_FIELD("depth_emu", g_depth_mode_emu16);
+    FBW_STAT_FIELD("highp", s.shader_highp);
+    FBW_STAT_FIELD("gl_ready", s.gl_ready);
+    FBW_STAT_FIELD("gles_major", g_gles_major);
+    FBW_STAT_FIELD("gles_minor", g_gles_minor);
+    FBW_STAT_FIELD("gles_profile", g_gles_profile);
+    FBW_STAT_FIELD("frame", s.frame_index);
+    FBW_STAT_FIELD("draws", s.draw_calls);
+    FBW_STAT_FIELD("verts", s.draw_vertices);
+    FBW_STAT_FIELD("tris", s.draw_triangles);
+    FBW_STAT_FIELD("elems", s.draw_elements_calls);
+    FBW_STAT_FIELD("upload_bytes", s.upload_bytes);
+    FBW_STAT_FIELD("upload_calls", s.upload_calls);
+    FBW_STAT_FIELD("bufdata", s.buffer_data_calls);
+    FBW_STAT_FIELD("bufsub", s.buffer_subdata_calls);
+    FBW_STAT_FIELD("rebuild_us", s.t_rebuild_us);
+    FBW_STAT_FIELD("dyn_us", s.t_dynamic_us);
+    FBW_STAT_FIELD("upload_us", s.t_upload_us);
+    FBW_STAT_FIELD("render_us", s.t_render_us);
+    FBW_STAT_FIELD("avg_us", s.t_render_avg_us);
+    FBW_STAT_FIELD("max_us", s.t_render_max_us);
+    FBW_STAT_FIELD("frames", s.lifetime_frames);
+    FBW_STAT_FIELD("l0_shell", s.l0_shell_verts);
+    FBW_STAT_FIELD("l1_shell", s.l1_shell_verts);
+    FBW_STAT_FIELD("b2", s.band2_verts);
+    FBW_STAT_FIELD("b3", s.band3_verts);
+    FBW_STAT_FIELD("nb_valid", s.neighbor_valid);
+    FBW_STAT_FIELD("nb_geo", s.neighbor_with_geo);
+    FBW_STAT_FIELD("nb_dirty", s.neighbor_dirty);
+    FBW_STAT_FIELD("inw_valid", s.inward_valid);
+    FBW_STAT_FIELD("inw_grid", s.inward_grid_on);
+    FBW_STAT_FIELD("inw_dirty", s.inward_dirty);
+    FBW_STAT_FIELD("l1_inw_valid", s.l1_inward_valid);
+    FBW_STAT_FIELD("l1_inw_grid", s.l1_inward_grid_on);
+    FBW_STAT_FIELD("l1_inw_dirty", s.l1_inward_dirty);
+    FBW_STAT_FIELD("dynv", s.dynamic_verts);
+    FBW_STAT_FIELD("lights", s.lights);
+    FBW_STAT_FIELD("ents", s.entities);
+    FBW_STAT_FIELD("mesh_builds", s.mesh_builds);
+    FBW_STAT_FIELD("mesh_verts", s.mesh_verts_emitted);
+    FBW_STAT_FIELD("mesh_quads", s.mesh_quads_emitted);
+    FBW_STAT_FIELD("bufdata_total", s.gl_buffer_data_total);
+    FBW_STAT_FIELD("bufsub_total", s.gl_buffer_subdata_total);
+    FBW_STAT_FIELD("upload_total", s.upload_bytes_total);
+    FBW_STAT_FIELD("index_mode", s.index_mode);
+    FBW_STAT_FIELD("slab_used", s.slab_bytes_used);
+    FBW_STAT_FIELD("slab_total", s.slab_bytes_total);
+    FBW_STAT_FIELD("slabs", s.slabs);
+    FBW_STAT_FIELD("handshake_ok", s.gl_state_handshake_ok);
+    // R0 v2/assertion counters (ES3 spec §16.8 names).
+    FBW_STAT_FIELD("live_handles", s.live_handles);
+    FBW_STAT_FIELD("staged_snapshots", s.staged_snapshots);
+    FBW_STAT_FIELD("committed_snapshots", s.committed_snapshots);
+    FBW_STAT_FIELD("rejected_pushes", s.rejected_pushes);
+    FBW_STAT_FIELD("rejected_commits", s.rejected_commits);
+    FBW_STAT_FIELD("rejected_binds", s.rejected_binds);
+    FBW_STAT_FIELD("rejected_destroys", s.rejected_destroys);
+    FBW_STAT_FIELD("obsolete_assets", s.obsolete_assets);
+    FBW_STAT_FIELD("worker_queued", s.worker_queued);
+    FBW_STAT_FIELD("worker_running", s.worker_running);
+    FBW_STAT_FIELD("worker_dropped", s.worker_dropped);
+    FBW_STAT_FIELD("asset_bytes", s.asset_bytes);
+    FBW_STAT_FIELD("alloc_stalls", s.alloc_stalls);
+    FBW_STAT_FIELD("bundles_desired", s.bundles_desired);
+    FBW_STAT_FIELD("bundles_waiting", s.bundles_waiting);
+    FBW_STAT_FIELD("bundles_published", s.bundles_published);
+    FBW_STAT_FIELD("bundles_swapped", s.bundles_swapped);
+    FBW_STAT_FIELD("draw_generation", s.draw_generation);
+    FBW_STAT_FIELD("building_generation", s.building_generation);
+    FBW_STAT_FIELD("generation_required", s.generation_required);
+    FBW_STAT_FIELD("generation_ready", s.generation_ready);
+    FBW_STAT_FIELD("generation_swap_count", s.generation_swap_count);
+    FBW_STAT_FIELD("generation_cancelled", s.generation_cancelled);
+    FBW_STAT_FIELD("retire_waits", s.retire_waits);
+    FBW_STAT_FIELD("bundle_invariant_violations", s.bundle_invariant_violations);
+    FBW_STAT_FIELD("hole_preview_pass_mismatches", s.hole_preview_pass_mismatches);
+    FBW_STAT_FIELD("hole_without_preview_draws", s.hole_without_preview_draws);
+    FBW_STAT_FIELD("preview_without_hole_draws", s.preview_without_hole_draws);
+    FBW_STAT_FIELD("slot_scans", s.slot_scans);
+    FBW_STAT_FIELD("legacy_vbo_uploads", s.legacy_vbo_uploads);
+    FBW_STAT_FIELD("snapshot_commits_on_cross", s.snapshot_commits_on_cross);
+    FBW_STAT_FIELD("mesh_builds_on_cross", s.mesh_builds_on_cross);
+    FBW_STAT_FIELD("transform_updates", s.transform_updates);
+#undef FBW_STAT_FIELD
+    return 0;
+}
+
+static int parse_stat_op(const char **pp, char op[4]) {
+    const char *p = *pp;
+    if (p[0] == '=' && p[1] == '=') { strcpy(op, "=="); *pp = p + 2; return 1; }
+    if (p[0] == '!' && p[1] == '=') { strcpy(op, "!="); *pp = p + 2; return 1; }
+    if (p[0] == '<' && p[1] == '=') { strcpy(op, "<="); *pp = p + 2; return 1; }
+    if (p[0] == '>' && p[1] == '=') { strcpy(op, ">="); *pp = p + 2; return 1; }
+    if (p[0] == '=') { strcpy(op, "=="); *pp = p + 1; return 1; }
+    if (p[0] == '<') { strcpy(op, "<");  *pp = p + 1; return 1; }
+    if (p[0] == '>') { strcpy(op, ">");  *pp = p + 1; return 1; }
+    return 0;
+}
+
+static int eval_stat_compare(long actual, const char *op, long want) {
+    if (strcmp(op, "==") == 0) return actual == want;
+    if (strcmp(op, "!=") == 0) return actual != want;
+    if (strcmp(op, ">=") == 0) return actual >= want;
+    if (strcmp(op, "<=") == 0) return actual <= want;
+    if (strcmp(op, ">") == 0) return actual > want;
+    if (strcmp(op, "<") == 0) return actual < want;
+    return 0;
+}
+
+static int check_stat_assertion(const char *expr, int lineno) {
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", expr ? expr : "");
+    char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    char *name = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '=' && *p != '!' &&
+           *p != '<' && *p != '>') p++;
+    if (p == name) {
+        fprintf(stderr, "ASSERT FAIL script line %d: missing field name in '%s'\n", lineno, expr);
+        return 0;
+    }
+    char saved = *p;
+    *p = 0;
+    char name_buf[128];
+    snprintf(name_buf, sizeof(name_buf), "%s", name);
+    *p = saved;
+    while (*p == ' ' || *p == '\t') p++;
+    char op[4] = "!=";
+    long want = 0;
+    if (*p == 0) {
+        // Bare `expect field` checks truthy/nonzero.
+    } else if (*p == '=' || *p == '!' || *p == '<' || *p == '>') {
+        if (!parse_stat_op((const char **)&p, op)) {
+            fprintf(stderr, "ASSERT FAIL script line %d: bad operator in '%s'\n", lineno, expr);
+            return 0;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == 0) {
+            fprintf(stderr, "ASSERT FAIL script line %d: missing value in '%s'\n", lineno, expr);
+            return 0;
+        }
+    } else {
+        // `expect field value` implies equality.
+        strcpy(op, "==");
+    }
+    char *end = NULL;
+    if (*p != 0) {
+        want = strtol(p, &end, 0);
+        if (!end || *end != 0) {
+            while (end && (*end == ' ' || *end == '\t')) end++;
+            if (!end || *end != 0) {
+                fprintf(stderr, "ASSERT FAIL script line %d: bad value in '%s'\n", lineno, expr);
+                return 0;
+            }
+        }
+    }
+    long actual = 0;
+    if (!stat_field_value(name_buf, &actual)) {
+        fprintf(stderr, "ASSERT FAIL script line %d: unknown stat field '%s'\n", lineno, name_buf);
+        return 0;
+    }
+    if (!eval_stat_compare(actual, op, want)) {
+        fprintf(stderr, "ASSERT FAIL script line %d: expect %s %s %ld (actual=%ld)\n",
+                lineno, name_buf, op, want, actual);
+        return 0;
+    }
+    if (g_verbose) {
+        fprintf(stderr, "[assert] line %d: %s %s %ld (actual=%ld) ok\n",
+                lineno, name_buf, op, want, actual);
+    }
+    return 1;
+}
+
+// Convenience invariant check for R0+ scenarios: bundle/hole-pass counters
+// must be zero (legacy slot_scans/fallback are intentionally not included
+// until the v2 path removes them).
+static int check_invariants_clean(int lineno) {
+    static const char *names[] = {
+        "bundle_invariant_violations",
+        "hole_preview_pass_mismatches",
+        "hole_without_preview_draws",
+        "preview_without_hole_draws"
+    };
+    int ok = 1;
+    FbwGlDebugStats s;
+    fbw_gl_debug_query(&s);
+    long vals[4] = {
+        s.bundle_invariant_violations,
+        s.hole_preview_pass_mismatches,
+        s.hole_without_preview_draws,
+        s.preview_without_hole_draws
+    };
+    for (int i = 0; i < 4; i++) {
+        if (vals[i] != 0) {
+            fprintf(stderr, "ASSERT FAIL script line %d: %s=%ld (expected 0)\n",
+                    lineno, names[i], vals[i]);
+            ok = 0;
+        }
+    }
+    if (ok && g_verbose) {
+        fprintf(stderr, "[assert] line %d: invariant counters clean ok\n", lineno);
+    }
+    return ok;
+}
+
+// Preview-only synthetic harness check: stats/ABI/invariant plumbing plus
+// field-name registration for the script assertion engine. R1 extends the
+// C-side selftest (fbw_gl_preview_selftest) with v2 core probes.
+static int preview_selftest(void) {
+    int fails = fbw_gl_preview_selftest();
+    static const char *new_fields[] = {
+        "live_handles", "staged_snapshots", "committed_snapshots",
+        "rejected_pushes", "rejected_commits", "rejected_binds", "rejected_destroys",
+        "obsolete_assets", "worker_queued", "worker_running", "worker_dropped",
+        "asset_bytes", "alloc_stalls", "bundles_desired", "bundles_waiting",
+        "bundles_published", "bundles_swapped", "draw_generation",
+        "building_generation", "generation_required", "generation_ready",
+        "generation_swap_count", "generation_cancelled", "retire_waits",
+        "bundle_invariant_violations", "hole_preview_pass_mismatches",
+        "hole_without_preview_draws", "preview_without_hole_draws", "slot_scans",
+        "legacy_vbo_uploads", "snapshot_commits_on_cross", "mesh_builds_on_cross",
+        "transform_updates"
+    };
+    for (size_t i = 0; i < sizeof(new_fields) / sizeof(new_fields[0]); i++) {
+        long v = 0;
+        if (!stat_field_value(new_fields[i], &v)) {
+            fprintf(stderr, "[fbw_preview_selftest] missing stat field '%s'\n", new_fields[i]);
+            fails++;
+        }
+    }
+    long v = 0;
+    if (!stat_field_value("abi", &v) || v != FBW_GL_DEBUG_ABI) {
+        fprintf(stderr, "[fbw_preview_selftest] abi field mismatch\n");
+        fails++;
+    }
+    if (stat_field_value("__no_such_stat_field__", &v)) {
+        fprintf(stderr, "[fbw_preview_selftest] unknown field accepted\n");
+        fails++;
+    }
+    if (!check_stat_assertion("abi>=0", 0)) {
+        fprintf(stderr, "[fbw_preview_selftest] assertion parser failed valid check\n");
+        fails++;
+    }
+    fprintf(stderr, "[fbw_preview_selftest] preview field/assertion plumbing: %s (%d failures)\n",
+            fails ? "FAIL" : "PASS", fails);
+    return fails;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1285,13 @@ static int run_script(const char *path) {
             print_stats("script");
         } else if (strcmp(cmd, "resetstats") == 0) {
             fbw_gl_debug_reset();
+        } else if (strcmp(cmd, "expect") == 0) {
+            char *rest = strtok(NULL, "\r\n");
+            if (!check_stat_assertion(rest, lineno)) { ok = 0; break; }
+        } else if (strcmp(cmd, "expect_clean") == 0) {
+            if (!check_invariants_clean(lineno)) { ok = 0; break; }
+        } else if (strcmp(cmd, "selftest") == 0) {
+            if (preview_selftest() != 0) { ok = 0; break; }
         } else if (strcmp(cmd, "growout") == 0) {
             preview_debug_grow();
         } else if (strcmp(cmd, "shrink") == 0) {
@@ -1043,6 +1369,7 @@ int main(int argc, char **argv) {
     double pose_px = 0, pose_py = 0, pose_pz = 0, pose_yaw = 0, pose_pitch = 0, pose_roll = 0;
     int have_pose = 0;
     int initial_screen = -1;
+    int do_selftest = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
@@ -1058,6 +1385,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--depth-bits") == 0 && i + 1 < argc) g_depth_bits_req = atoi(argv[++i]);
         else if (strcmp(argv[i], "--stats") == 0) g_print_stats = 1;
         else if (strcmp(argv[i], "--stats-csv") == 0 && i + 1 < argc) stats_csv_path = argv[++i];
+        else if (strcmp(argv[i], "--selftest") == 0) do_selftest = 1;
         else if (strcmp(argv[i], "--quiet") == 0) g_verbose = 0;
         else if (strcmp(argv[i], "--pose") == 0 && i + 6 < argc) {
             pose_px = atof(argv[++i]); pose_py = atof(argv[++i]); pose_pz = atof(argv[++i]);
@@ -1069,18 +1397,24 @@ int main(int argc, char **argv) {
                 "                   [--pose px py pz yaw_deg pitch_deg roll_deg] [--screen N]\n"
                 "                   [--script file] [--load save.bin] [--save save.bin]\n"
                 "                   [--time-ms MS] [--depth-bits 16|24] [--stats] [--stats-csv file]\n"
-                "                   [--quiet]\n");
+                "                   [--selftest] [--quiet]\n");
             return 0;
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             return 2;
         }
     }
-    if (!out_path && !script_path) {
-        fprintf(stderr, "error: need --out and/or --script\n");
+    if (!out_path && !script_path && !do_selftest) {
+        fprintf(stderr, "error: need --out and/or --script (or --selftest)\n");
         return 2;
     }
     if (!egl_setup(g_width, g_height)) return 1;
+    if (do_selftest) {
+        int fails = preview_selftest();
+        egl_teardown();
+        free(g_ops);
+        return fails ? 1 : 0;
+    }
     if (stats_csv_path) stats_csv_open(stats_csv_path);
 
     goose_init(argc, argv);

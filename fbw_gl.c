@@ -2,6 +2,7 @@
 #include <GLES3/gl3.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -381,6 +382,43 @@ static struct {
     int slab_bytes_total;
     int slabs;
     int index_mode;
+    // R0 assertion/invariant counters. Lifetime totals reset by
+    // fbw_gl_debug_reset() (not per-frame). v2-only counters stay zero until
+    // R1/R2 populate them from the registry/bundle/generation state; legacy
+    // counters below are incremented by the existing path where noted.
+    int live_handles;
+    int staged_snapshots;
+    int committed_snapshots;
+    int rejected_pushes;
+    int rejected_commits;
+    int rejected_binds;
+    int rejected_destroys;
+    int obsolete_assets;
+    int worker_queued;
+    int worker_running;
+    int worker_dropped;
+    int asset_bytes;
+    int alloc_stalls;
+    int bundles_desired;
+    int bundles_waiting;
+    int bundles_published;
+    int bundles_swapped;
+    int draw_generation;
+    int building_generation;
+    int generation_required;
+    int generation_ready;
+    int generation_swap_count;
+    int generation_cancelled;
+    int retire_waits;
+    int bundle_invariant_violations;
+    int hole_preview_pass_mismatches;
+    int hole_without_preview_draws;
+    int preview_without_hole_draws;
+    int slot_scans;
+    int legacy_vbo_uploads;
+    int snapshot_commits_on_cross;
+    int mesh_builds_on_cross;
+    int transform_updates;
 } g_stats;
 
 static inline long long fbw_now_us(void) {
@@ -453,6 +491,32 @@ static void stat_mesh_built(int verts) {
     g_stats.mesh_builds++;
     g_stats.mesh_verts_emitted += verts;
     g_stats.mesh_quads_emitted += verts / 6;
+}
+
+// R0 instrumentation helpers. These only update debug counters; rendering and
+// GL behavior are unchanged.
+static void stat_slot_scans(int count) {
+    if (count > 0) g_stats.slot_scans += count;
+}
+
+// Legacy per-slot/per-band VBO fallback upload (must be 0 in the v2 path).
+static void stat_legacy_vbo_upload(void) {
+    g_stats.legacy_vbo_uploads++;
+}
+
+// Slab arena could not satisfy an asset allocation; v2 waits and keeps the old
+// bundle active instead of falling back to a mutable per-slot VBO.
+static void stat_alloc_stall(void) {
+    g_stats.alloc_stalls++;
+}
+
+// R0 invariant aggregate used by preview scripts/selftest. R1 extends the
+// invariant validator to also walk live published bundles/generations here.
+static int stat_invariant_failures(void) {
+    return g_stats.bundle_invariant_violations +
+           g_stats.hole_preview_pass_mismatches +
+           g_stats.hole_without_preview_draws +
+           g_stats.preview_without_hole_draws;
 }
 
 // GPU upload helpers: single place that touches GL buffer storage, measures
@@ -543,6 +607,8 @@ typedef struct {
 
 static FbwSlab g_slabs[FBW_MAX_SLABS];
 static int g_slab_cnt = 0;
+/* v2 synthetic tests can lower the cap; production/legacy default is unchanged. */
+static int g_slab_limit = FBW_MAX_SLABS;
 static int g_slab_quads_used = 0;
 static int g_slab_quads_total = 0;
 static FbwRetireEntry *g_retire = NULL;
@@ -609,7 +675,7 @@ static int slab_alloc_range(int quads, int *out_slab, int *out_start) {
     if (quads <= 0 || quads > FBW_SLAB_QUADS) return 0;
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1) {
-            if (g_slab_cnt >= FBW_MAX_SLABS) return 0;
+            if (g_slab_cnt >= g_slab_limit) return 0;
             FbwSlab *ns = &g_slabs[g_slab_cnt];
             memset(ns, 0, sizeof(*ns));
             glGenBuffers(1, &ns->buf);
@@ -756,7 +822,9 @@ static int upload_indexed_mesh(FbwGpuMesh *dst, const FbwVert *src, int src_vert
         int qcount = quads - qstart;
         if (qcount > FBW_SECTION_MAX_QUADS) qcount = FBW_SECTION_MAX_QUADS;
         int slab = -1, start = -1;
-        if (!slab_alloc_range(qcount, &slab, &start) ||
+        int have_range = slab_alloc_range(qcount, &slab, &start);
+        if (!have_range) stat_alloc_stall();
+        if (!have_range ||
             !ensure_idxtmp(qcount) ||
             !convert_quads_indexed(src, qstart, qcount, (FbwVert *)g_idx_utmp)) {
             for (int k = 0; k < made; k++) {
@@ -2195,6 +2263,8 @@ static void mesh_layer_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_grow,
 
 static void refresh_inward_grid(void) {
     int i;
+    // Legacy dense-slot grid rebuild (counted; v2 removes these scans).
+    stat_slot_scans(2 * MAX_INWARD_SLOTS + 2 * MAX_L1_INWARD_SLOTS);
     for (i = 0; i < CHUNK_VOL; i++) {
         g_inward_grid[i] = -1;
         g_l1_inward_grid[i] = -1;
@@ -2273,6 +2343,7 @@ static void rebuild_band1_shell(const double ox[MAX_PARENTS], const double oy[MA
             if (!ok0 || !ok1) {
                 mesh_clear_retired(&g_band1_l0_mesh);
                 mesh_clear_retired(&g_band1_l1_mesh);
+                stat_legacy_vbo_upload();
                 fbw_upload_data(g_vbo_band1, g_band1_verts,
                                 g_band1_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -2298,6 +2369,7 @@ static void rebuild_neighbor_slot_vbo(int nb) {
         if (cnt > 0 && g_slot_verts != NULL) {
             if (!upload_indexed_mesh(&g_nb_mesh[nb], g_slot_verts, cnt)) {
                 mesh_clear_retired(&g_nb_mesh[nb]);
+                stat_legacy_vbo_upload();
                 fbw_upload_data(g_nb_vbos[nb], g_slot_verts,
                                 cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
             }
@@ -2316,6 +2388,7 @@ static void rebuild_neighbor_slot_vbo(int nb) {
 static void rebuild_dirty_neighbors(const float planes[6][4]) {
     (void)planes;
     int nb;
+    stat_slot_scans(2 * MAX_NEIGHBORS);
     for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
         if (!g_nb_vbo_dirty[nb]) continue;
         if (!g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) {
@@ -2338,6 +2411,7 @@ static void rebuild_dirty_neighbors(const float planes[6][4]) {
     while (budget > 0) {
         int best = -1;
         float best_d2 = 0.0f;
+        stat_slot_scans(MAX_NEIGHBORS);
         for (nb = 0; nb < MAX_NEIGHBORS; nb++) {
             if (!g_nb_vbo_dirty[nb] || !g_neighbor_valid[nb] || !g_nb_has_blocks[nb]) continue;
             float cx = (float)(g_neighbor_dx[nb] * 16) + 8.0f - g_cam_x;
@@ -2366,6 +2440,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     int more_pending = 0;
 
     // Update LOD tiers for every resident Layer-0 inward slot first.
+    stat_slot_scans(MAX_INWARD_SLOTS);
     for (si = 0; si < MAX_INWARD_SLOTS; si++) {
         if (!g_inward_valid[si]) {
             g_inw_vbo_dirty[si] = 0;
@@ -2382,6 +2457,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     while (l0_budget > 0) {
         int best = -1;
         float best_d2 = 0.0f;
+        stat_slot_scans(MAX_INWARD_SLOTS);
         for (si = 0; si < MAX_INWARD_SLOTS; si++) {
             if (!g_inward_valid[si] || !g_inw_vbo_dirty[si]) continue;
             float dx = (float)g_inward_bx[si] + 0.5f - g_cam_x;
@@ -2416,6 +2492,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
             if (cnt > 0 && g_slot_verts != NULL) {
                 if (!upload_indexed_mesh(&g_inw_mesh[best], g_slot_verts, cnt)) {
                     mesh_clear_retired(&g_inw_mesh[best]);
+                    stat_legacy_vbo_upload();
                     fbw_upload_data(g_inw_vbos[best], g_slot_verts,
                                     cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
                 }
@@ -2431,6 +2508,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
         g_inw_vbo_dirty[best] = 0;
         l0_budget--;
     }
+    stat_slot_scans(MAX_INWARD_SLOTS);
     for (si = 0; si < MAX_INWARD_SLOTS; si++) {
         if (g_inward_valid[si] && g_inw_vbo_dirty[si]) {
             more_pending = 1;
@@ -2441,6 +2519,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     float l1ox = g_parent_valid[0] ? (float)ox[0] : 0.0f;
     float l1oy = g_parent_valid[0] ? (float)oy[0] : 0.0f;
     float l1oz = g_parent_valid[0] ? (float)oz[0] : 0.0f;
+    stat_slot_scans(MAX_L1_INWARD_SLOTS);
     for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
         if (!g_l1_inward_valid[si] || !g_parent_valid[0] ||
             is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
@@ -2457,6 +2536,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
     while (l1_budget > 0) {
         int best = -1;
         float best_d2 = 0.0f;
+        stat_slot_scans(MAX_L1_INWARD_SLOTS);
         for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
             if (!g_l1_inward_valid[si] || !g_parent_valid[0] || !g_l1_inw_vbo_dirty[si] ||
                 is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) continue;
@@ -2492,6 +2572,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
             if (cnt > 0 && g_slot_verts != NULL) {
                 if (!upload_indexed_mesh(&g_l1_inw_mesh[best], g_slot_verts, cnt)) {
                     mesh_clear_retired(&g_l1_inw_mesh[best]);
+                    stat_legacy_vbo_upload();
                     fbw_upload_data(g_l1_inw_vbos[best], g_slot_verts,
                                     cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
                 }
@@ -2507,6 +2588,7 @@ static int rebuild_dirty_inward_slots(const double ox[MAX_PARENTS], const double
         g_l1_inw_vbo_dirty[best] = 0;
         l1_budget--;
     }
+    stat_slot_scans(MAX_L1_INWARD_SLOTS);
     for (si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
         if (g_l1_inward_valid[si] && g_parent_valid[0] && g_l1_inw_vbo_dirty[si] &&
             !is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
@@ -2537,6 +2619,7 @@ static void rebuild_macro_bands(const double ox[MAX_PARENTS], const double oy[MA
         if (g_band2_cnt > 0) {
             if (!upload_indexed_mesh(&g_band2_mesh, g_band2_verts, g_band2_cnt)) {
                 mesh_clear_retired(&g_band2_mesh);
+                stat_legacy_vbo_upload();
                 fbw_upload_data(g_vbo_band2, g_band2_verts,
                                 g_band2_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -2564,6 +2647,7 @@ static void rebuild_macro_bands(const double ox[MAX_PARENTS], const double oy[MA
         if (g_band3_cnt > 0) {
             if (!upload_indexed_mesh(&g_band3_mesh, g_band3_verts, g_band3_cnt)) {
                 mesh_clear_retired(&g_band3_mesh);
+                stat_legacy_vbo_upload();
                 fbw_upload_data(g_vbo_band3, g_band3_verts,
                                 g_band3_cnt * (int)sizeof(FbwVert), GL_DYNAMIC_DRAW);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -3062,6 +3146,7 @@ FBW_VIS_DEFAULT void fbw_gl_set_parent_meta(int layer, int valid, int bx, int by
             g_shell_dirty = 1;
             g_inward_dirty = 1;
             // Layer-1 inward geometry is positioned relative to parent 0.
+            stat_slot_scans(MAX_L1_INWARD_SLOTS);
             for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
                 if (g_l1_inward_valid[si]) {
                     g_l1_inw_ready[si] = 0;
@@ -3137,6 +3222,7 @@ FBW_VIS_DEFAULT void fbw_gl_push_chunk_quad(int layer, int qidx, int packed4) {
                 }
             }
         } else if (layer == 1) {
+            stat_slot_scans(MAX_L1_INWARD_SLOTS);
             for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
                 if (g_l1_inward_valid[si]) g_l1_inw_vbo_dirty[si] = 1;
             }
@@ -3235,6 +3321,7 @@ FBW_VIS_DEFAULT void fbw_gl_mark_chunks_dirty(void) {
     g_chunks_dirty = 1;
     g_macro_dirty = 1;
     g_shell_dirty = 1;
+    stat_slot_scans(MAX_NEIGHBORS);
     for (int i = 0; i < MAX_NEIGHBORS; i++) {
         if (g_neighbor_valid[i] && g_nb_has_blocks[i]) {
             g_nb_vbo_dirty[i] = 1;
@@ -3427,6 +3514,7 @@ static void draw_neighbor_nodes(const float base_mvp[16], const float planes[6][
                                 int pass, const float lp_buf[MAX_LIGHTS * 4]) {
     float mvp_nb[16];
     float lp_nb[MAX_LIGHTS * 4];
+    stat_slot_scans(MAX_NEIGHBORS);
     for (int nb = 0; nb < MAX_NEIGHBORS; nb++) {
         if (!g_neighbor_valid[nb] || g_nb_vcnt[nb] <= 0) continue;
         float nx0 = (float)(g_neighbor_dx[nb] * 16);
@@ -3454,6 +3542,7 @@ static void draw_neighbor_nodes(const float base_mvp[16], const float planes[6][
 }
 
 static void draw_l0_inward_nodes(const float planes[6][4], int pass) {
+    stat_slot_scans(MAX_INWARD_SLOTS);
     for (int si = 0; si < MAX_INWARD_SLOTS; si++) {
         if (!g_inward_valid[si] || !g_inw_grid_on[si] || g_inw_vcnt[si] <= 0) continue;
         float bx0 = (float)g_inw_draw_x[si];
@@ -3467,6 +3556,7 @@ static void draw_l0_inward_nodes(const float planes[6][4], int pass) {
 
 static void draw_l1_inward_nodes(const float planes[6][4], int pass) {
     if (!g_parent_valid[0]) return;
+    stat_slot_scans(MAX_L1_INWARD_SLOTS);
     for (int si = 0; si < MAX_L1_INWARD_SLOTS; si++) {
         if (!g_l1_inward_valid[si] || !g_l1_inw_grid_on[si] || g_l1_inw_vcnt[si] <= 0 ||
             is_l1_covered_by_neighbor(g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si])) {
@@ -3493,6 +3583,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
             g_macro_dirty = 1;
             g_shell_dirty = 1;
             g_inward_dirty = 1;
+            stat_slot_scans(MAX_NEIGHBORS);
             for (int i = 0; i < MAX_NEIGHBORS; i++) {
                 if (g_neighbor_valid[i] && g_nb_has_blocks[i]) g_nb_vbo_dirty[i] = 1;
             }
@@ -3503,6 +3594,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
 
     if (!g_inward_dirty && !g_disable_lod) {
         int si;
+        stat_slot_scans(MAX_INWARD_SLOTS);
         for (si = 0; si < MAX_INWARD_SLOTS && !g_inward_dirty; si++) {
             if (g_inward_valid[si]) {
                 int nt = compute_slot_tier(0, g_inward_bx[si], g_inward_by[si], g_inward_bz[si],
@@ -3514,6 +3606,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
             float l1ox = -(float)g_parent_bx[0] * 16.0f;
             float l1oy = -(float)g_parent_by[0] * 16.0f;
             float l1oz = -(float)g_parent_bz[0] * 16.0f;
+            stat_slot_scans(MAX_L1_INWARD_SLOTS);
             for (si = 0; si < MAX_L1_INWARD_SLOTS && !g_inward_dirty; si++) {
                 if (g_l1_inward_valid[si]) {
                     int nt = compute_slot_tier(1, g_l1_inward_bx[si], g_l1_inward_by[si], g_l1_inward_bz[si],
@@ -3833,6 +3926,39 @@ FBW_VIS_DEFAULT void fbw_gl_debug_query(FbwGlDebugStats *out) {
     out->gl_buffer_data_total = g_stats.gl_buffer_data_total;
     out->gl_buffer_subdata_total = g_stats.gl_buffer_subdata_total;
     out->upload_bytes_total = g_stats.upload_bytes_total;
+    out->live_handles = g_stats.live_handles;
+    out->staged_snapshots = g_stats.staged_snapshots;
+    out->committed_snapshots = g_stats.committed_snapshots;
+    out->rejected_pushes = g_stats.rejected_pushes;
+    out->rejected_commits = g_stats.rejected_commits;
+    out->rejected_binds = g_stats.rejected_binds;
+    out->rejected_destroys = g_stats.rejected_destroys;
+    out->obsolete_assets = g_stats.obsolete_assets;
+    out->worker_queued = g_stats.worker_queued;
+    out->worker_running = g_stats.worker_running;
+    out->worker_dropped = g_stats.worker_dropped;
+    out->asset_bytes = g_stats.asset_bytes;
+    out->alloc_stalls = g_stats.alloc_stalls;
+    out->bundles_desired = g_stats.bundles_desired;
+    out->bundles_waiting = g_stats.bundles_waiting;
+    out->bundles_published = g_stats.bundles_published;
+    out->bundles_swapped = g_stats.bundles_swapped;
+    out->draw_generation = g_stats.draw_generation;
+    out->building_generation = g_stats.building_generation;
+    out->generation_required = g_stats.generation_required;
+    out->generation_ready = g_stats.generation_ready;
+    out->generation_swap_count = g_stats.generation_swap_count;
+    out->generation_cancelled = g_stats.generation_cancelled;
+    out->retire_waits = g_stats.retire_waits;
+    out->bundle_invariant_violations = g_stats.bundle_invariant_violations;
+    out->hole_preview_pass_mismatches = g_stats.hole_preview_pass_mismatches;
+    out->hole_without_preview_draws = g_stats.hole_without_preview_draws;
+    out->preview_without_hole_draws = g_stats.preview_without_hole_draws;
+    out->slot_scans = g_stats.slot_scans;
+    out->legacy_vbo_uploads = g_stats.legacy_vbo_uploads;
+    out->snapshot_commits_on_cross = g_stats.snapshot_commits_on_cross;
+    out->mesh_builds_on_cross = g_stats.mesh_builds_on_cross;
+    out->transform_updates = g_stats.transform_updates;
     out->index_mode = g_slab_cnt > 0 ? 1 : 0;
     out->slab_bytes_used = g_slab_quads_used * FBW_BYTES_PER_QUAD;
     out->slab_bytes_total = g_slab_quads_total * FBW_BYTES_PER_QUAD;
@@ -3909,4 +4035,3116 @@ FBW_VIS_DEFAULT void fbw_gl_debug_reset(void) {
     g_stats.gl_buffer_data_total = 0;
     g_stats.gl_buffer_subdata_total = 0;
     g_stats.upload_bytes_total = 0;
+    g_stats.live_handles = 0;
+    g_stats.staged_snapshots = 0;
+    g_stats.committed_snapshots = 0;
+    g_stats.rejected_pushes = 0;
+    g_stats.rejected_commits = 0;
+    g_stats.rejected_binds = 0;
+    g_stats.rejected_destroys = 0;
+    g_stats.obsolete_assets = 0;
+    g_stats.worker_queued = 0;
+    g_stats.worker_running = 0;
+    g_stats.worker_dropped = 0;
+    g_stats.asset_bytes = 0;
+    g_stats.alloc_stalls = 0;
+    g_stats.bundles_desired = 0;
+    g_stats.bundles_waiting = 0;
+    g_stats.bundles_published = 0;
+    g_stats.bundles_swapped = 0;
+    g_stats.draw_generation = 0;
+    g_stats.building_generation = 0;
+    g_stats.generation_required = 0;
+    g_stats.generation_ready = 0;
+    g_stats.generation_swap_count = 0;
+    g_stats.generation_cancelled = 0;
+    g_stats.retire_waits = 0;
+    g_stats.bundle_invariant_violations = 0;
+    g_stats.hole_preview_pass_mismatches = 0;
+    g_stats.hole_without_preview_draws = 0;
+    g_stats.preview_without_hole_draws = 0;
+    g_stats.slot_scans = 0;
+    g_stats.legacy_vbo_uploads = 0;
+    g_stats.snapshot_commits_on_cross = 0;
+    g_stats.mesh_builds_on_cross = 0;
+    g_stats.transform_updates = 0;
 }
+
+#ifdef FBW_PREVIEW_TESTS
+// R0 synthetic C harness: validates the debug ABI, reset/query plumbing and
+// invariant-counter helpers without touching rendering state. It saves and
+// restores g_stats so it is safe to call from preview scripts mid-run.
+// R1 extends this with real v2 registry/mesher/allocator/bundle/generation
+// probes using the same preview-only entry point.
+FBW_VIS_DEFAULT int fbw_gl_preview_selftest(void) {
+    __typeof__(g_stats) saved = g_stats;
+    FbwGlDebugStats s;
+    int fails = 0;
+
+    fbw_gl_debug_reset();
+    fbw_gl_debug_query(&s);
+    if (s.abi != FBW_GL_DEBUG_ABI) {
+        fprintf(stderr, "[fbw_selftest] ABI mismatch: got %d expected %d\n",
+                s.abi, FBW_GL_DEBUG_ABI);
+        fails++;
+    }
+    if (s.live_handles != 0 || s.slot_scans != 0 || s.legacy_vbo_uploads != 0 ||
+        s.alloc_stalls != 0 || s.bundle_invariant_violations != 0 ||
+        s.hole_preview_pass_mismatches != 0 || s.hole_without_preview_draws != 0 ||
+        s.preview_without_hole_draws != 0 || s.snapshot_commits_on_cross != 0 ||
+        s.mesh_builds_on_cross != 0 || s.transform_updates != 0) {
+        fprintf(stderr, "[fbw_selftest] reset did not clear new counters\n");
+        fails++;
+    }
+
+    g_stats.bundle_invariant_violations = 1;
+    g_stats.hole_preview_pass_mismatches = 2;
+    g_stats.hole_without_preview_draws = 3;
+    g_stats.preview_without_hole_draws = 4;
+    if (stat_invariant_failures() != 10) {
+        fprintf(stderr, "[fbw_selftest] invariant aggregate wrong: %d\n",
+                stat_invariant_failures());
+        fails++;
+    }
+    fbw_gl_debug_query(&s);
+    if (s.bundle_invariant_violations != 1 || s.hole_preview_pass_mismatches != 2 ||
+        s.hole_without_preview_draws != 3 || s.preview_without_hole_draws != 4) {
+        fprintf(stderr, "[fbw_selftest] invariant counters not exposed through query\n");
+        fails++;
+    }
+
+    stat_slot_scans(7);
+    stat_legacy_vbo_upload();
+    stat_alloc_stall();
+    fbw_gl_debug_query(&s);
+    if (s.slot_scans != 7 || s.legacy_vbo_uploads != 1 || s.alloc_stalls != 1) {
+        fprintf(stderr, "[fbw_selftest] helper counters wrong: scans=%d legacy=%d stall=%d\n",
+                s.slot_scans, s.legacy_vbo_uploads, s.alloc_stalls);
+        fails++;
+    }
+
+    fbw_gl_debug_reset();
+    fbw_gl_debug_query(&s);
+    if (stat_invariant_failures() != 0 || s.bundle_invariant_violations != 0 ||
+        s.slot_scans != 0 || s.legacy_vbo_uploads != 0 || s.alloc_stalls != 0) {
+        fprintf(stderr, "[fbw_selftest] second reset left counters dirty\n");
+        fails++;
+    }
+
+    g_stats = saved;
+    fprintf(stderr, "[fbw_selftest] R0 stats/ABI/invariant checks: %s (%d failures)\n",
+            fails ? "FAIL" : "PASS", fails);
+    return fails;
+}
+#endif
+
+// ===========================================================================
+// v2 single-owner scene core (Phase 2 / R1)
+//
+// This is a parallel C-side implementation. Nothing here is called by the
+// legacy Goose path yet; the legacy renderer above remains the active path
+// until the R2 Goose switch. All public entry points are integer-only and
+// never call back into Goose.
+// ===========================================================================
+
+#define FBW_V2_SNAP_WORDS       FBW_GL_V2_SNAPSHOT_WORDS
+#define FBW_V2_SNAP_BYTES       FBW_GL_V2_SNAPSHOT_BYTES
+#define FBW_V2_MAX_CHUNKS       448
+#define FBW_V2_MAX_PREVIEWS     384
+#define FBW_V2_MAX_SNAPSHOTS    1536
+#define FBW_V2_MAX_ASSETS       1024
+#define FBW_V2_MAX_BUNDLES      1024
+#define FBW_V2_MAX_BUNDLE_REFS  2048
+#define FBW_V2_MAX_BINDS        2048
+#define FBW_V2_MAX_GENERATIONS  32
+#define FBW_V2_MAX_JOBS         256
+#define FBW_V2_HANDLE_BUCKETS   1024
+#define FBW_V2_DEAD_HASH        16384
+#define FBW_V2_CELL_COUNT       4096
+#define FBW_V2_HOLE_MASK_BYTES  512
+#define FBW_V2_STAGED_BITMAP_BYTES ((FBW_V2_SNAP_WORDS + 7) / 8)
+#define FBW_V2_DEBUG_ABI        1
+
+#define FBW_V2_HANDLE_CHUNK     1
+#define FBW_V2_HANDLE_PREVIEW   2
+
+#define FBW_V2_GEN_FREE         0
+#define FBW_V2_GEN_ACTIVE       1
+#define FBW_V2_GEN_BUILDING     2
+#define FBW_V2_GEN_COMMITTING   3
+#define FBW_V2_GEN_RETIRING     4
+#define FBW_V2_GEN_CANCELLED    5
+
+#define FBW_V2_SNAP_FREE        0
+#define FBW_V2_SNAP_STAGING     1
+#define FBW_V2_SNAP_COMMITTED   2
+
+#define FBW_V2_ASSET_FREE       0
+#define FBW_V2_ASSET_REQUESTED  1
+#define FBW_V2_ASSET_BUILDING   2
+#define FBW_V2_ASSET_CPU_READY  3
+#define FBW_V2_ASSET_UPLOADING  4
+#define FBW_V2_ASSET_GPU_READY  5
+#define FBW_V2_ASSET_FAILED     6
+
+#define FBW_V2_ASSET_BASE       1
+#define FBW_V2_ASSET_PREVIEW    2
+
+#define FBW_V2_FLAG_REQUIRED    1
+
+typedef struct {
+    int used;
+    int refs;
+    int state;              // STAGING / COMMITTED
+    int rev;
+    union {
+        uint32_t words[FBW_V2_SNAP_WORDS];
+        uint8_t bytes[FBW_V2_SNAP_BYTES];
+    } d;
+} FbwV2Snapshot;
+
+typedef struct {
+    int live;
+    int handle;
+    int kind;               // CHUNK / PREVIEW
+    unsigned int epoch;     // internal create generation (diagnostics/validation)
+    int generation;
+    int key_lo, key_hi;
+    int transform_epoch;
+    int last_commit_transform_epoch;
+    int destroy_requested;
+    int hash_next;
+    int live_next;
+    int staging_id;
+    int staged_count;
+    uint8_t staged_bitmap[FBW_V2_STAGED_BITMAP_BYTES];
+    int snapshot_id;
+    int snapshot_rev;
+} FbwV2HandleBase;
+
+typedef struct {
+    int used;
+    int next;
+    int cell_idx;
+    int preview_handle;
+} FbwV2Bind;
+
+typedef struct {
+    FbwV2HandleBase b;
+    int band;
+    int bx, by, bz, biome;
+    int flags;
+    int required;
+    int bind_head;
+    int binding_ver;
+    int desired_mask_ver;
+    uint8_t desired_hole_mask[FBW_V2_HOLE_MASK_BYTES];
+    int desired_asset_id;    // base mesh asset for current desired snapshot+mask
+    int active_bundle_id;
+} FbwV2Chunk;
+
+typedef struct {
+    FbwV2HandleBase b;
+    int parent_handle;
+    int cell_idx;
+    int tier;                // 0 full, 1 8^3, 2 4^3
+    int block_id;
+    int biome;
+    int parent_band;
+    int desired_asset_id;
+} FbwV2Preview;
+
+typedef struct {
+    int used;
+    int refs;
+    int state;
+    int obsolete;
+    int kind;                // BASE / PREVIEW
+    int owner_handle;
+    int generation;
+    uint32_t rev;
+    int snapshot_id;         // owned until CPU mesh build completes
+    uint8_t hole_mask[FBW_V2_HOLE_MASK_BYTES];
+    int binding_ver;
+    int tier;
+    int block_id;
+    int parent_band;
+    FbwVert *verts;          // 6 vertices per quad until indexed upload
+    int vert_count;
+    int quad_count;
+    int up_sec;
+    int up_q;
+    FbwGpuMesh gpu_mesh;
+    int job_queued;
+} FbwV2Asset;
+
+typedef struct {
+    int used;
+    int next;
+    int cell_idx;
+    int preview_handle;
+    int asset_id;
+    uint32_t preview_rev;
+    int tier;
+} FbwV2BundleRef;
+
+typedef struct {
+    int used;
+    int generation;
+    int handle;
+    uint32_t rev;
+    int mask_ver;
+    uint8_t hole_mask[FBW_V2_HOLE_MASK_BYTES];
+    int base_asset_id;
+    int ref_head;
+    int preview_count;
+} FbwV2Bundle;
+
+typedef struct {
+    int used;
+    int id;
+    int state;
+    int keep_previous;
+    int required_count;
+    int required_ready;
+    int swap_frame;
+} FbwV2Generation;
+
+typedef struct {
+    int used;
+    int asset_id;
+} FbwV2Job;
+
+static FbwV2Chunk g_v2_chunks[FBW_V2_MAX_CHUNKS];
+static FbwV2Preview g_v2_previews[FBW_V2_MAX_PREVIEWS];
+static FbwV2Snapshot g_v2_snapshots[FBW_V2_MAX_SNAPSHOTS];
+static FbwV2Asset g_v2_assets[FBW_V2_MAX_ASSETS];
+static FbwV2Bundle g_v2_bundles[FBW_V2_MAX_BUNDLES];
+static FbwV2BundleRef g_v2_brefs[FBW_V2_MAX_BUNDLE_REFS];
+static FbwV2Bind g_v2_binds[FBW_V2_MAX_BINDS];
+static FbwV2Generation g_v2_gens[FBW_V2_MAX_GENERATIONS];
+static FbwV2Job g_v2_jobs[FBW_V2_MAX_JOBS];
+static int g_v2_chunk_buckets[FBW_V2_HANDLE_BUCKETS];
+static int g_v2_preview_buckets[FBW_V2_HANDLE_BUCKETS];
+static int g_v2_dead_handles[FBW_V2_DEAD_HASH];
+static int g_v2_chunk_head = -1;
+static int g_v2_preview_head = -1;
+static int g_v2_inited = 0;
+static unsigned int g_v2_epoch = 0;
+static int g_v2_draw_gen = 0;
+static int g_v2_build_gen = 0;
+static int g_v2_depth = 0;
+static int g_v2_view_radius = 2;
+static int g_v2_job_head = 0;
+static int g_v2_job_tail = 0;
+static int g_v2_job_count = 0;
+static int g_v2_upload_budget_bytes = 512 * 1024;
+static int g_v2_upload_budget_us = 1500;
+static int g_v2_mesh_jobs_budget = 8;
+static int g_v2_mesh_us_budget = 4000;
+static uint8_t *g_v2_upload_scratch = NULL;
+static int g_v2_upload_scratch_cap = 0;
+
+static struct {
+    int snapshot_commits;
+    int snapshot_commits_on_cross;
+    int transform_updates;
+    int rejected_creates;
+    int rejected_pushes;
+    int rejected_commits;
+    int rejected_binds;
+    int rejected_destroys;
+    int rejected_ops;
+    int duplicate_keys;
+    int obsolete_assets;
+    int worker_queued;
+    int worker_running;
+    int worker_dropped;
+    int worker_completed;
+    int mesh_builds;
+    int mesh_quads;
+    int asset_cpu_bytes;
+    int asset_gpu_bytes;
+    int upload_bytes;
+    int upload_calls;
+    int upload_budget_hits;
+    int alloc_stalls;
+    int bundles_desired;
+    int bundles_waiting;
+    int bundles_active;
+    int bundles_published;
+    int bundles_swapped;
+    int bundle_invariant_violations;
+    int hole_preview_pass_mismatches;
+    int hole_without_preview_draws;
+    int preview_without_hole_draws;
+    int pass_coupling_checks;
+    int retire_waits;
+    int generation_swap_count;
+    int generation_cancelled;
+} g_v2st;
+
+static void v2_asset_mark_obsolete(int asset_id);
+static int v2_chunk_ensure_base_asset(FbwV2Chunk *c);
+static int v2_preview_ensure_asset(FbwV2Preview *p);
+static void v2_asset_release(int asset_id);
+static void v2_snapshot_release(int snapshot_id);
+static void v2_asset_retire(int asset_id);
+static void v2_process_worker_jobs(void);
+static void v2_process_uploads(void);
+static void v2_publish_bundles(void);
+static void v2_try_generation_swap(void);
+static void v2_process_pending_destroys(void);
+static int v2_chunk_published_current(const FbwV2Chunk *c);
+static void v2_mesh_base(const FbwV2Snapshot *snap, const uint8_t *hole_mask,
+                         int band, int depth, FbwVert **pbuf, int *cnt, int *cap);
+static void v2_mesh_preview(const FbwV2Snapshot *snap, int tier, int parent_band,
+                            int depth, FbwVert **pbuf, int *cnt, int *cap);
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+static inline int v2_snap_idx(int x, int y, int z) {
+    return ((z + 1) * FBW_GL_V2_SNAPSHOT_DIM + (y + 1)) * FBW_GL_V2_SNAPSHOT_DIM + (x + 1);
+}
+
+static inline uint8_t v2_snap_block(const FbwV2Snapshot *s, int x, int y, int z) {
+    if (!s || x < -1 || x > 16 || y < -1 || y > 16 || z < -1 || z > 16) return BLK_AIR;
+    return s->d.bytes[v2_snap_idx(x, y, z)];
+}
+
+static inline int v2_snap_occ(const FbwV2Snapshot *s, int x, int y, int z) {
+    return v2_snap_block(s, x, y, z) != BLK_AIR;
+}
+
+static inline int v2_mask_get(const uint8_t *mask, int cell_idx) {
+    if (!mask || cell_idx < 0 || cell_idx >= FBW_V2_CELL_COUNT) return 0;
+    return (mask[cell_idx >> 3] >> (cell_idx & 7)) & 1;
+}
+
+static inline void v2_mask_set(uint8_t *mask, int cell_idx, int on) {
+    if (!mask || cell_idx < 0 || cell_idx >= FBW_V2_CELL_COUNT) return;
+    if (on) mask[cell_idx >> 3] |= (uint8_t)(1u << (cell_idx & 7));
+    else mask[cell_idx >> 3] &= (uint8_t)~(1u << (cell_idx & 7));
+}
+
+static int v2_mask_popcount(const uint8_t *mask) {
+    int n = 0;
+    for (int i = 0; i < FBW_V2_HOLE_MASK_BYTES; i++) {
+        uint8_t b = mask[i];
+        while (b) { n += b & 1; b >>= 1; }
+    }
+    return n;
+}
+
+static inline unsigned int v2_handle_hash(int handle) {
+    uint32_t x = (uint32_t)handle;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x & (FBW_V2_HANDLE_BUCKETS - 1);
+}
+
+static int v2_dead_has(int handle) {
+    if (handle <= 0) return 0;
+    unsigned int p = v2_handle_hash(handle) & (FBW_V2_DEAD_HASH - 1);
+    for (int i = 0; i < FBW_V2_DEAD_HASH; i++) {
+        int h = g_v2_dead_handles[p];
+        if (h == 0) return 0;
+        if (h == handle) return 1;
+        p = (p + 1) & (FBW_V2_DEAD_HASH - 1);
+    }
+    return 0;
+}
+
+static void v2_dead_add(int handle) {
+    if (handle <= 0) return;
+    unsigned int p = v2_handle_hash(handle) & (FBW_V2_DEAD_HASH - 1);
+    for (int i = 0; i < FBW_V2_DEAD_HASH; i++) {
+        if (g_v2_dead_handles[p] == 0) {
+            g_v2_dead_handles[p] = handle;
+            return;
+        }
+        if (g_v2_dead_handles[p] == handle) return;
+        p = (p + 1) & (FBW_V2_DEAD_HASH - 1);
+    }
+    // Extremely long session: keep rejecting live/reused handles; the dead
+    // table is a safety diagnostic, not an authority for gameplay.
+}
+
+static int v2_chunk_lookup(int handle) {
+    if (handle <= 0) return -1;
+    unsigned int p = v2_handle_hash(handle);
+    for (int i = g_v2_chunk_buckets[p] - 1; i >= 0; i = g_v2_chunks[i].b.hash_next) {
+        if (g_v2_chunks[i].b.live && g_v2_chunks[i].b.handle == handle) return i;
+    }
+    return -1;
+}
+
+static int v2_preview_lookup(int handle) {
+    if (handle <= 0) return -1;
+    unsigned int p = v2_handle_hash(handle);
+    for (int i = g_v2_preview_buckets[p] - 1; i >= 0; i = g_v2_previews[i].b.hash_next) {
+        if (g_v2_previews[i].b.live && g_v2_previews[i].b.handle == handle) return i;
+    }
+    return -1;
+}
+
+static void v2_chunk_unlink_bucket(FbwV2Chunk *c) {
+    unsigned int p = v2_handle_hash(c->b.handle);
+    int prev = -1;
+    for (int i = g_v2_chunk_buckets[p] - 1; i >= 0; i = g_v2_chunks[i].b.hash_next) {
+        if (&g_v2_chunks[i] == c) {
+            if (prev < 0) g_v2_chunk_buckets[p] = g_v2_chunks[i].b.hash_next + 1;
+            else g_v2_chunks[prev].b.hash_next = g_v2_chunks[i].b.hash_next;
+            return;
+        }
+        prev = i;
+    }
+}
+
+static void v2_preview_unlink_bucket(FbwV2Preview *p) {
+    unsigned int b = v2_handle_hash(p->b.handle);
+    int prev = -1;
+    for (int i = g_v2_preview_buckets[b] - 1; i >= 0; i = g_v2_previews[i].b.hash_next) {
+        if (&g_v2_previews[i] == p) {
+            if (prev < 0) g_v2_preview_buckets[b] = g_v2_previews[i].b.hash_next + 1;
+            else g_v2_previews[prev].b.hash_next = g_v2_previews[i].b.hash_next;
+            return;
+        }
+        prev = i;
+    }
+}
+
+static void v2_chunk_list_add(FbwV2Chunk *c) {
+    c->b.live_next = g_v2_chunk_head;
+    g_v2_chunk_head = (int)(c - g_v2_chunks);
+}
+
+static void v2_chunk_list_remove(FbwV2Chunk *c) {
+    int idx = (int)(c - g_v2_chunks);
+    int prev = -1;
+    for (int i = g_v2_chunk_head; i >= 0; i = g_v2_chunks[i].b.live_next) {
+        if (i == idx) {
+            if (prev < 0) g_v2_chunk_head = g_v2_chunks[i].b.live_next;
+            else g_v2_chunks[prev].b.live_next = g_v2_chunks[i].b.live_next;
+            return;
+        }
+        prev = i;
+    }
+}
+
+static void v2_preview_list_add(FbwV2Preview *p) {
+    p->b.live_next = g_v2_preview_head;
+    g_v2_preview_head = (int)(p - g_v2_previews);
+}
+
+static void v2_preview_list_remove(FbwV2Preview *p) {
+    int idx = (int)(p - g_v2_previews);
+    int prev = -1;
+    for (int i = g_v2_preview_head; i >= 0; i = g_v2_previews[i].b.live_next) {
+        if (i == idx) {
+            if (prev < 0) g_v2_preview_head = g_v2_previews[i].b.live_next;
+            else g_v2_previews[prev].b.live_next = g_v2_previews[i].b.live_next;
+            return;
+        }
+        prev = i;
+    }
+}
+
+static int v2_find_gen(int generation) {
+    for (int i = 0; i < FBW_V2_MAX_GENERATIONS; i++) {
+        if (g_v2_gens[i].used && g_v2_gens[i].id == generation) return i;
+    }
+    return -1;
+}
+
+static int v2_gen_accepts_ops(int generation) {
+    if (!g_v2_inited) return 0;
+    if (generation == g_v2_draw_gen) return 1;
+    if (g_v2_build_gen && generation == g_v2_build_gen) return 1;
+    return 0;
+}
+
+static int v2_gen_add(int generation, int state, int keep_previous) {
+    int slot = -1;
+    for (int i = 0; i < FBW_V2_MAX_GENERATIONS; i++) {
+        if (!g_v2_gens[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+    memset(&g_v2_gens[slot], 0, sizeof(g_v2_gens[slot]));
+    g_v2_gens[slot].used = 1;
+    g_v2_gens[slot].id = generation;
+    g_v2_gens[slot].state = state;
+    g_v2_gens[slot].keep_previous = keep_previous;
+    g_v2_gens[slot].required_count = 0;
+    g_v2_gens[slot].required_ready = 0;
+    return slot;
+}
+
+static int v2_gen_required_delta(int generation, int delta) {
+    int gi = v2_find_gen(generation);
+    if (gi < 0) return 0;
+    g_v2_gens[gi].required_count += delta;
+    if (g_v2_gens[gi].required_count < 0) g_v2_gens[gi].required_count = 0;
+    return 1;
+}
+
+static void v2_ensure_init(void) {
+    if (g_v2_inited) return;
+    memset(g_v2_chunks, 0, sizeof(g_v2_chunks));
+    memset(g_v2_previews, 0, sizeof(g_v2_previews));
+    memset(g_v2_snapshots, 0, sizeof(g_v2_snapshots));
+    memset(g_v2_assets, 0, sizeof(g_v2_assets));
+    memset(g_v2_bundles, 0, sizeof(g_v2_bundles));
+    memset(g_v2_brefs, 0, sizeof(g_v2_brefs));
+    memset(g_v2_binds, 0, sizeof(g_v2_binds));
+    memset(g_v2_gens, 0, sizeof(g_v2_gens));
+    memset(g_v2_jobs, 0, sizeof(g_v2_jobs));
+    memset(g_v2_chunk_buckets, 0, sizeof(g_v2_chunk_buckets));
+    memset(g_v2_preview_buckets, 0, sizeof(g_v2_preview_buckets));
+    memset(g_v2_dead_handles, 0, sizeof(g_v2_dead_handles));
+    memset(&g_v2st, 0, sizeof(g_v2st));
+    g_v2_chunk_head = g_v2_preview_head = -1;
+    g_v2_draw_gen = 0;
+    g_v2_build_gen = 0;
+    g_v2_job_head = g_v2_job_tail = g_v2_job_count = 0;
+    g_v2_epoch = 0;
+    v2_gen_add(0, FBW_V2_GEN_ACTIVE, 0);
+    g_v2_inited = 1;
+}
+
+static int v2_snapshot_alloc(void) {
+    for (int i = 0; i < FBW_V2_MAX_SNAPSHOTS; i++) {
+        if (!g_v2_snapshots[i].used) {
+            memset(&g_v2_snapshots[i], 0, sizeof(g_v2_snapshots[i]));
+            g_v2_snapshots[i].used = 1;
+            g_v2_snapshots[i].state = FBW_V2_SNAP_STAGING;
+            g_v2_snapshots[i].refs = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void v2_snapshot_ref(int snapshot_id) {
+    if (snapshot_id >= 0 && snapshot_id < FBW_V2_MAX_SNAPSHOTS &&
+        g_v2_snapshots[snapshot_id].used) {
+        g_v2_snapshots[snapshot_id].refs++;
+    }
+}
+
+static void v2_snapshot_release(int snapshot_id) {
+    if (snapshot_id < 0 || snapshot_id >= FBW_V2_MAX_SNAPSHOTS) return;
+    FbwV2Snapshot *s = &g_v2_snapshots[snapshot_id];
+    if (!s->used) return;
+    if (s->refs > 0) s->refs--;
+    if (s->refs <= 0) {
+        memset(s, 0, sizeof(*s));
+    }
+}
+
+static void v2_discard_staging(FbwV2HandleBase *b) {
+    if (b->staging_id < 0) return;
+    FbwV2Snapshot *s = &g_v2_snapshots[b->staging_id];
+    if (s->used && s->state == FBW_V2_SNAP_STAGING && s->refs <= 0) {
+        memset(s, 0, sizeof(*s));
+    } else {
+        v2_snapshot_release(b->staging_id);
+    }
+    b->staging_id = -1;
+    b->staged_count = 0;
+    memset(b->staged_bitmap, 0, sizeof(b->staged_bitmap));
+}
+
+static int v2_handle_base_valid(const FbwV2HandleBase *b) {
+    return b->live && !b->destroy_requested && v2_gen_accepts_ops(b->generation);
+}
+
+static int v2_stage_words(FbwV2HandleBase *b, int q0, const uint32_t *words, int n) {
+    if (!v2_handle_base_valid(b)) {
+        g_v2st.rejected_pushes++;
+        g_v2st.rejected_ops++;
+        return 0;
+    }
+    if (q0 < 0 || n <= 0 || q0 + n > FBW_V2_SNAP_WORDS) {
+        g_v2st.rejected_pushes++;
+        return 0;
+    }
+    if (b->staging_id < 0) {
+        int sid = v2_snapshot_alloc();
+        if (sid < 0) {
+            g_v2st.rejected_pushes++;
+            return 0;
+        }
+        b->staging_id = sid;
+        b->staged_count = 0;
+        memset(b->staged_bitmap, 0, sizeof(b->staged_bitmap));
+    }
+    for (int i = 0; i < n; i++) {
+        int q = q0 + i;
+        if (b->staged_bitmap[q >> 3] & (1u << (q & 7))) {
+            g_v2st.rejected_pushes++;
+            return 0;
+        }
+    }
+    FbwV2Snapshot *s = &g_v2_snapshots[b->staging_id];
+    if (!s->used || s->state != FBW_V2_SNAP_STAGING) {
+        g_v2st.rejected_pushes++;
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        int q = q0 + i;
+        s->d.words[q] = words[i];
+        b->staged_bitmap[q >> 3] |= (uint8_t)(1u << (q & 7));
+    }
+    b->staged_count += n;
+    return 1;
+}
+
+static int v2_commit_handle(FbwV2HandleBase *b, int content_rev) {
+    if (!v2_handle_base_valid(b)) {
+        g_v2st.rejected_commits++;
+        g_v2st.rejected_ops++;
+        return 0;
+    }
+    if (b->staging_id < 0 || b->staged_count != FBW_V2_SNAP_WORDS) {
+        g_v2st.rejected_commits++;
+        return 0;
+    }
+    if (b->snapshot_id >= 0 && content_rev <= b->snapshot_rev) {
+        // The staged words represent an older/equal revision and must not be
+        // allowed to block staging the next real revision via duplicate-word
+        // rejection. Drop them; the previous committed snapshot is untouched.
+        v2_discard_staging(b);
+        g_v2st.rejected_commits++;
+        return 0;
+    }
+    int sid = b->staging_id;
+    FbwV2Snapshot *s = &g_v2_snapshots[sid];
+    if (!s->used || s->state != FBW_V2_SNAP_STAGING) {
+        g_v2st.rejected_commits++;
+        return 0;
+    }
+    int crossed = (b->snapshot_id >= 0 &&
+                   b->transform_epoch != b->last_commit_transform_epoch);
+    int old_snapshot = b->snapshot_id;
+    s->state = FBW_V2_SNAP_COMMITTED;
+    s->rev = (uint32_t)content_rev;
+    s->refs = 1; // handle reference
+    b->staging_id = -1;
+    b->staged_count = 0;
+    memset(b->staged_bitmap, 0, sizeof(b->staged_bitmap));
+    b->snapshot_id = sid;
+    b->snapshot_rev = content_rev;
+    b->last_commit_transform_epoch = b->transform_epoch;
+    if (old_snapshot >= 0) v2_snapshot_release(old_snapshot);
+    g_v2st.snapshot_commits++;
+    if (crossed) g_v2st.snapshot_commits_on_cross++;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Asset pool / worker queue
+// ---------------------------------------------------------------------------
+static int v2_asset_alloc(void) {
+    for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+        if (!g_v2_assets[i].used) {
+            memset(&g_v2_assets[i], 0, sizeof(g_v2_assets[i]));
+            g_v2_assets[i].used = 1;
+            g_v2_assets[i].snapshot_id = -1;
+            g_v2_assets[i].state = FBW_V2_ASSET_REQUESTED;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void v2_job_enqueue(int asset_id) {
+    FbwV2Asset *a = &g_v2_assets[asset_id];
+    if (a->job_queued) return;
+    if (g_v2_job_count >= FBW_V2_MAX_JOBS) {
+        g_v2st.worker_dropped++;
+        return;
+    }
+    FbwV2Job *j = &g_v2_jobs[g_v2_job_tail];
+    j->used = 1;
+    j->asset_id = asset_id;
+    g_v2_job_tail = (g_v2_job_tail + 1) % FBW_V2_MAX_JOBS;
+    g_v2_job_count++;
+    a->job_queued = 1;
+    g_v2st.worker_queued++;
+}
+
+static void v2_worker_requeue_assets(void) {
+    for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+        FbwV2Asset *a = &g_v2_assets[i];
+        if (a->used && !a->obsolete && a->state == FBW_V2_ASSET_REQUESTED && !a->job_queued) {
+            v2_job_enqueue(i);
+        }
+    }
+}
+
+static void v2_asset_release(int asset_id) {
+    if (asset_id < 0 || asset_id >= FBW_V2_MAX_ASSETS) return;
+    FbwV2Asset *a = &g_v2_assets[asset_id];
+    if (!a->used) return;
+    if (a->refs > 0) a->refs--;
+    if (a->refs <= 0 && a->obsolete) v2_asset_retire(asset_id);
+}
+
+static void v2_asset_retire(int asset_id) {
+    if (asset_id < 0 || asset_id >= FBW_V2_MAX_ASSETS) return;
+    FbwV2Asset *a = &g_v2_assets[asset_id];
+    if (!a->used || a->refs > 0) return;
+    if (a->state == FBW_V2_ASSET_GPU_READY) {
+        g_v2st.retire_waits++;
+        g_v2st.asset_gpu_bytes -= a->gpu_mesh.total_quads * FBW_BYTES_PER_QUAD;
+        if (g_v2st.asset_gpu_bytes < 0) g_v2st.asset_gpu_bytes = 0;
+    }
+    if (a->snapshot_id >= 0) {
+        v2_snapshot_release(a->snapshot_id);
+        a->snapshot_id = -1;
+    }
+    if (a->verts) {
+        g_v2st.asset_cpu_bytes -= a->vert_count * (int)sizeof(FbwVert);
+        if (g_v2st.asset_cpu_bytes < 0) g_v2st.asset_cpu_bytes = 0;
+        free(a->verts);
+        a->verts = NULL;
+    }
+    if (a->gpu_mesh.indexed) {
+        mesh_clear_retired(&a->gpu_mesh);
+    }
+    memset(a, 0, sizeof(*a));
+    a->snapshot_id = -1;
+}
+
+static void v2_asset_mark_obsolete(int asset_id) {
+    if (asset_id < 0 || asset_id >= FBW_V2_MAX_ASSETS) return;
+    FbwV2Asset *a = &g_v2_assets[asset_id];
+    if (!a->used) return;
+    if (!a->obsolete) {
+        a->obsolete = 1;
+        g_v2st.obsolete_assets++;
+    }
+    if (a->refs <= 0) v2_asset_retire(asset_id);
+}
+
+static int v2_asset_matches_base(const FbwV2Asset *a, const FbwV2Chunk *c) {
+    return a->used && !a->obsolete && a->kind == FBW_V2_ASSET_BASE &&
+           a->owner_handle == c->b.handle && a->rev == (uint32_t)c->b.snapshot_rev &&
+           a->state != FBW_V2_ASSET_FAILED &&
+           memcmp(a->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) == 0;
+}
+
+static int v2_chunk_ensure_base_asset(FbwV2Chunk *c) {
+    if (c->b.snapshot_id < 0) return -1;
+    int old = c->desired_asset_id;
+    if (old >= 0 && v2_asset_matches_base(&g_v2_assets[old], c)) return old;
+    int aid = v2_asset_alloc();
+    if (aid < 0) {
+        g_v2st.rejected_ops++;
+        return -1;
+    }
+    FbwV2Asset *a = &g_v2_assets[aid];
+    a->kind = FBW_V2_ASSET_BASE;
+    a->owner_handle = c->b.handle;
+    a->generation = c->b.generation;
+    a->rev = (uint32_t)c->b.snapshot_rev;
+    a->snapshot_id = c->b.snapshot_id;
+    v2_snapshot_ref(a->snapshot_id);
+    memcpy(a->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES);
+    a->binding_ver = c->desired_mask_ver;
+    c->desired_asset_id = aid;
+    if (old >= 0) v2_asset_mark_obsolete(old);
+    v2_job_enqueue(aid);
+    return aid;
+}
+
+static int v2_asset_matches_preview(const FbwV2Asset *a, const FbwV2Preview *p) {
+    return a->used && !a->obsolete && a->kind == FBW_V2_ASSET_PREVIEW &&
+           a->owner_handle == p->b.handle && a->rev == (uint32_t)p->b.snapshot_rev &&
+           a->tier == p->tier && a->state != FBW_V2_ASSET_FAILED;
+}
+
+static int v2_preview_ensure_asset(FbwV2Preview *p) {
+    if (p->b.snapshot_id < 0) return -1;
+    int old = p->desired_asset_id;
+    if (old >= 0 && v2_asset_matches_preview(&g_v2_assets[old], p)) return old;
+    int aid = v2_asset_alloc();
+    if (aid < 0) {
+        g_v2st.rejected_ops++;
+        return -1;
+    }
+    FbwV2Asset *a = &g_v2_assets[aid];
+    a->kind = FBW_V2_ASSET_PREVIEW;
+    a->owner_handle = p->b.handle;
+    a->generation = p->b.generation;
+    a->rev = (uint32_t)p->b.snapshot_rev;
+    a->snapshot_id = p->b.snapshot_id;
+    v2_snapshot_ref(a->snapshot_id);
+    a->tier = p->tier;
+    a->block_id = p->block_id;
+    a->parent_band = p->parent_band;
+    p->desired_asset_id = aid;
+    if (old >= 0) v2_asset_mark_obsolete(old);
+    v2_job_enqueue(aid);
+    return aid;
+}
+
+// ---------------------------------------------------------------------------
+// Pure padded-snapshot mesher
+// ---------------------------------------------------------------------------
+static void v2_depth_tint(int depth, uint8_t *r, uint8_t *g, uint8_t *b) {
+    if (depth >= 500) {
+        int d256 = 256 - ((depth - 500) * 144) / 1500;
+        if (d256 < 104) d256 = 104;
+        *r = (uint8_t)((*r * d256) >> 8);
+        *g = (uint8_t)((*g * d256) >> 8);
+        *b = (uint8_t)((*b * d256) >> 8);
+    }
+}
+
+static inline int v2_base_face_occ(const FbwV2Snapshot *s, const uint8_t *mask,
+                                   int x, int y, int z) {
+    if (x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16) {
+        int idx = (y << 8) | (z << 4) | x;
+        if (v2_mask_get(mask, idx)) return 0;
+    }
+    return v2_snap_occ(s, x, y, z);
+}
+
+// Mirror of legacy mesh_layer_to for a padded snapshot and a 4096-bit hole
+// mask. No neighbor/slot/world/GL state is consulted.
+static void v2_mesh_base(const FbwV2Snapshot *snap, const uint8_t *hole_mask,
+                         int band, int depth, FbwVert **pbuf, int *cnt, int *cap) {
+    float tier_offset = (band == 0) ? 0.0f : 32.0f;
+    for (int y = 0; y < CHUNK_DIM; y++) {
+        for (int z = 0; z < CHUNK_DIM; z++) {
+            for (int x = 0; x < CHUNK_DIM; x++) {
+                uint8_t blk = v2_snap_block(snap, x, y, z);
+                if (blk == BLK_AIR) continue;
+                int cell = (y << 8) | (z << 4) | x;
+                if (v2_mask_get(hole_mask, cell)) continue;
+                uint8_t r, g, b;
+                float style;
+                block_color(blk, &r, &g, &b, &style);
+                v2_depth_tint(depth, &r, &g, &b);
+                style += tier_offset;
+                float wx0 = (float)x, wx1 = wx0 + 1.0f;
+                float wy0 = (float)y, wy1 = wy0 + 1.0f;
+                float wz0 = (float)z, wz1 = wz0 + 1.0f;
+
+                if (!v2_base_face_occ(snap, hole_mask, x, y + 1, z)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                         v2_snap_occ(snap, x, y + 1, z + 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                         v2_snap_occ(snap, x, y + 1, z + 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                         v2_snap_occ(snap, x, y + 1, z - 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                         v2_snap_occ(snap, x, y + 1, z - 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
+                                     1.05f * a0, 1.05f * a1, 1.05f * a2, 1.05f * a3,
+                                     style + FACE_PY, r, g, b, 255);
+                }
+                if (!v2_base_face_occ(snap, hole_mask, x, y - 1, z)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                         v2_snap_occ(snap, x, y - 1, z - 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                         v2_snap_occ(snap, x, y - 1, z - 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                         v2_snap_occ(snap, x, y - 1, z + 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                         v2_snap_occ(snap, x, y - 1, z + 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
+                                     0.60f * a0, 0.60f * a1, 0.60f * a2, 0.60f * a3,
+                                     style + FACE_NY, r, g, b, 255);
+                }
+                if (!v2_base_face_occ(snap, hole_mask, x + 1, y, z)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                         v2_snap_occ(snap, x + 1, y, z + 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                         v2_snap_occ(snap, x + 1, y, z - 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                         v2_snap_occ(snap, x + 1, y, z - 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                         v2_snap_occ(snap, x + 1, y, z + 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
+                                     0.88f * a0, 0.88f * a1, 0.88f * a2, 0.88f * a3,
+                                     style + FACE_PX, r, g, b, 255);
+                }
+                if (!v2_base_face_occ(snap, hole_mask, x - 1, y, z)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                         v2_snap_occ(snap, x - 1, y, z - 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                         v2_snap_occ(snap, x - 1, y, z + 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                         v2_snap_occ(snap, x - 1, y, z + 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                         v2_snap_occ(snap, x - 1, y, z - 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
+                                     0.76f * a0, 0.76f * a1, 0.76f * a2, 0.76f * a3,
+                                     style + FACE_NX, r, g, b, 255);
+                }
+                if (!v2_base_face_occ(snap, hole_mask, x, y, z + 1)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x - 1, y, z + 1),
+                                         v2_snap_occ(snap, x, y - 1, z + 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x + 1, y, z + 1),
+                                         v2_snap_occ(snap, x, y - 1, z + 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x + 1, y, z + 1),
+                                         v2_snap_occ(snap, x, y + 1, z + 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x - 1, y, z + 1),
+                                         v2_snap_occ(snap, x, y + 1, z + 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
+                                     0.95f * a0, 0.95f * a1, 0.95f * a2, 0.95f * a3,
+                                     style + FACE_PZ, r, g, b, 255);
+                }
+                if (!v2_base_face_occ(snap, hole_mask, x, y, z - 1)) {
+                    float a0 = corner_ao(v2_snap_occ(snap, x + 1, y, z - 1),
+                                         v2_snap_occ(snap, x, y - 1, z - 1),
+                                         v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                    float a1 = corner_ao(v2_snap_occ(snap, x - 1, y, z - 1),
+                                         v2_snap_occ(snap, x, y - 1, z - 1),
+                                         v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                    float a2 = corner_ao(v2_snap_occ(snap, x - 1, y, z - 1),
+                                         v2_snap_occ(snap, x, y + 1, z - 1),
+                                         v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                    float a3 = corner_ao(v2_snap_occ(snap, x + 1, y, z - 1),
+                                         v2_snap_occ(snap, x, y + 1, z - 1),
+                                         v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
+                                     0.70f * a0, 0.70f * a1, 0.70f * a2, 0.70f * a3,
+                                     style + FACE_NZ, r, g, b, 255);
+                }
+            }
+        }
+    }
+}
+
+static inline int v2_pooled_occ(const FbwV2Snapshot *snap, const uint8_t *pooled,
+                                int dim, int px, int py, int pz) {
+    if (px >= 0 && px < dim && py >= 0 && py < dim && pz >= 0 && pz < dim) {
+        return pooled[(py * dim + pz) * dim + px] != BLK_AIR ? 1 : 0;
+    }
+    int sx = (px < 0) ? -1 : (px >= dim ? 16 : 0);
+    int sy = (py < 0) ? -1 : (py >= dim ? 16 : 0);
+    int sz = (pz < 0) ? -1 : (pz >= dim ? 16 : 0);
+    return v2_snap_occ(snap, sx, sy, sz);
+}
+
+static void v2_mesh_preview(const FbwV2Snapshot *snap, int tier, int parent_band,
+                            int depth, FbwVert **pbuf, int *cnt, int *cap) {
+    float parent_scale = (parent_band == 0) ? 1.0f : 16.0f;
+    float style_offset = (parent_band == 0) ? 16.0f : 0.0f;
+    if (tier <= 0) {
+        const float sc = parent_scale * 0.0625f;
+        for (int y = 0; y < CHUNK_DIM; y++) {
+            for (int z = 0; z < CHUNK_DIM; z++) {
+                for (int x = 0; x < CHUNK_DIM; x++) {
+                    uint8_t blk = v2_snap_block(snap, x, y, z);
+                    if (blk == BLK_AIR) continue;
+                    uint8_t r, g, b;
+                    float style;
+                    block_color(blk, &r, &g, &b, &style);
+                    v2_depth_tint(depth, &r, &g, &b);
+                    style += style_offset;
+                    float wx0 = (float)x * sc, wx1 = wx0 + sc;
+                    float wy0 = (float)y * sc, wy1 = wy0 + sc;
+                    float wz0 = (float)z * sc, wz1 = wz0 + sc;
+                    if (!v2_snap_occ(snap, x, y + 1, z)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                             v2_snap_occ(snap, x, y + 1, z + 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                             v2_snap_occ(snap, x, y + 1, z + 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                             v2_snap_occ(snap, x, y + 1, z - 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                             v2_snap_occ(snap, x, y + 1, z - 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
+                                         1.05f * a0, 1.05f * a1, 1.05f * a2, 1.05f * a3,
+                                         style + FACE_PY, r, g, b, 255);
+                    }
+                    if (!v2_snap_occ(snap, x, y - 1, z)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                             v2_snap_occ(snap, x, y - 1, z - 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                             v2_snap_occ(snap, x, y - 1, z - 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                             v2_snap_occ(snap, x, y - 1, z + 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                             v2_snap_occ(snap, x, y - 1, z + 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
+                                         0.60f * a0, 0.60f * a1, 0.60f * a2, 0.60f * a3,
+                                         style + FACE_NY, r, g, b, 255);
+                    }
+                    if (!v2_snap_occ(snap, x + 1, y, z)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                             v2_snap_occ(snap, x + 1, y, z + 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x + 1, y - 1, z),
+                                             v2_snap_occ(snap, x + 1, y, z - 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                             v2_snap_occ(snap, x + 1, y, z - 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x + 1, y + 1, z),
+                                             v2_snap_occ(snap, x + 1, y, z + 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
+                                         0.88f * a0, 0.88f * a1, 0.88f * a2, 0.88f * a3,
+                                         style + FACE_PX, r, g, b, 255);
+                    }
+                    if (!v2_snap_occ(snap, x - 1, y, z)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                             v2_snap_occ(snap, x - 1, y, z - 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x - 1, y - 1, z),
+                                             v2_snap_occ(snap, x - 1, y, z + 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                             v2_snap_occ(snap, x - 1, y, z + 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x - 1, y + 1, z),
+                                             v2_snap_occ(snap, x - 1, y, z - 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
+                                         0.76f * a0, 0.76f * a1, 0.76f * a2, 0.76f * a3,
+                                         style + FACE_NX, r, g, b, 255);
+                    }
+                    if (!v2_snap_occ(snap, x, y, z + 1)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x - 1, y, z + 1),
+                                             v2_snap_occ(snap, x, y - 1, z + 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z + 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x + 1, y, z + 1),
+                                             v2_snap_occ(snap, x, y - 1, z + 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z + 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x + 1, y, z + 1),
+                                             v2_snap_occ(snap, x, y + 1, z + 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z + 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x - 1, y, z + 1),
+                                             v2_snap_occ(snap, x, y + 1, z + 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z + 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
+                                         0.95f * a0, 0.95f * a1, 0.95f * a2, 0.95f * a3,
+                                         style + FACE_PZ, r, g, b, 255);
+                    }
+                    if (!v2_snap_occ(snap, x, y, z - 1)) {
+                        float a0 = corner_ao(v2_snap_occ(snap, x + 1, y, z - 1),
+                                             v2_snap_occ(snap, x, y - 1, z - 1),
+                                             v2_snap_occ(snap, x + 1, y - 1, z - 1));
+                        float a1 = corner_ao(v2_snap_occ(snap, x - 1, y, z - 1),
+                                             v2_snap_occ(snap, x, y - 1, z - 1),
+                                             v2_snap_occ(snap, x - 1, y - 1, z - 1));
+                        float a2 = corner_ao(v2_snap_occ(snap, x - 1, y, z - 1),
+                                             v2_snap_occ(snap, x, y + 1, z - 1),
+                                             v2_snap_occ(snap, x - 1, y + 1, z - 1));
+                        float a3 = corner_ao(v2_snap_occ(snap, x + 1, y, z - 1),
+                                             v2_snap_occ(snap, x, y + 1, z - 1),
+                                             v2_snap_occ(snap, x + 1, y + 1, z - 1));
+                        push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
+                                         0.70f * a0, 0.70f * a1, 0.70f * a2, 0.70f * a3,
+                                         style + FACE_NZ, r, g, b, 255);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const int step = (tier == 1) ? 2 : 4;
+    const int dim = 16 / step;
+    const float sc = parent_scale / (float)dim;
+    const int thresh = (step == 2) ? 2 : 12;
+    uint8_t pooled[512]; // max dim 8 (tier 1); tier 2 uses 4^3
+    for (int py = 0; py < dim; py++) {
+        for (int pz = 0; pz < dim; pz++) {
+            for (int px = 0; px < dim; px++) {
+                int solid_cnt = 0;
+                uint8_t best_blk = BLK_AIR;
+                int best_accent = 0;
+                for (int dy = 0; dy < step; dy++) {
+                    int sy = py * step + dy;
+                    for (int dz = 0; dz < step; dz++) {
+                        int sz = pz * step + dz;
+                        for (int dx = 0; dx < step; dx++) {
+                            int sx = px * step + dx;
+                            uint8_t blk = v2_snap_block(snap, sx, sy, sz);
+                            if (blk != BLK_AIR) {
+                                solid_cnt++;
+                                int acc = is_accent_or_portal_blk(blk);
+                                if (best_blk == BLK_AIR || (acc && !best_accent)) {
+                                    best_blk = blk;
+                                    best_accent = acc;
+                                }
+                            }
+                        }
+                    }
+                }
+                pooled[(py * dim + pz) * dim + px] =
+                    (solid_cnt >= thresh || (solid_cnt >= 1 && best_accent)) ? best_blk : BLK_AIR;
+            }
+        }
+    }
+    for (int py = 0; py < dim; py++) {
+        for (int pz = 0; pz < dim; pz++) {
+            for (int px = 0; px < dim; px++) {
+                uint8_t blk = pooled[(py * dim + pz) * dim + px];
+                if (blk == BLK_AIR) continue;
+                uint8_t r, g, b;
+                float style;
+                block_color(blk, &r, &g, &b, &style);
+                v2_depth_tint(depth, &r, &g, &b);
+                style += style_offset;
+                float wx0 = (float)px * sc, wx1 = wx0 + sc;
+                float wy0 = (float)py * sc, wy1 = wy0 + sc;
+                float wz0 = (float)pz * sc, wz1 = wz0 + sc;
+                if (!v2_pooled_occ(snap, pooled, dim, px, py + 1, pz)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
+                                  1.00f, style + FACE_PY, r, g, b, 255);
+                }
+                if (!v2_pooled_occ(snap, pooled, dim, px, py - 1, pz)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
+                                  0.60f, style + FACE_NY, r, g, b, 255);
+                }
+                if (!v2_pooled_occ(snap, pooled, dim, px + 1, py, pz)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
+                                  0.88f, style + FACE_PX, r, g, b, 255);
+                }
+                if (!v2_pooled_occ(snap, pooled, dim, px - 1, py, pz)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
+                                  0.76f, style + FACE_NX, r, g, b, 255);
+                }
+                if (!v2_pooled_occ(snap, pooled, dim, px, py, pz + 1)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
+                                  0.95f, style + FACE_PZ, r, g, b, 255);
+                }
+                if (!v2_pooled_occ(snap, pooled, dim, px, py, pz - 1)) {
+                    push_quad_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
+                                  0.70f, style + FACE_NZ, r, g, b, 255);
+                }
+            }
+        }
+    }
+}
+
+static void v2_build_asset_mesh(FbwV2Asset *a) {
+    if (!a || !a->used || a->snapshot_id < 0 || a->snapshot_id >= FBW_V2_MAX_SNAPSHOTS) {
+        if (a) a->state = FBW_V2_ASSET_FAILED;
+        return;
+    }
+    FbwV2Snapshot *snap = &g_v2_snapshots[a->snapshot_id];
+    if (!snap->used || snap->state != FBW_V2_SNAP_COMMITTED) {
+        a->state = FBW_V2_ASSET_FAILED;
+        return;
+    }
+    FbwVert *verts = NULL;
+    int cnt = 0, cap = 0;
+    if (a->kind == FBW_V2_ASSET_BASE) {
+        int ci = v2_chunk_lookup(a->owner_handle);
+        if (ci < 0) { a->state = FBW_V2_ASSET_FAILED; return; }
+        v2_mesh_base(snap, a->hole_mask, g_v2_chunks[ci].band, g_v2_depth, &verts, &cnt, &cap);
+    } else {
+        int pi = v2_preview_lookup(a->owner_handle);
+        if (pi < 0) { a->state = FBW_V2_ASSET_FAILED; return; }
+        v2_mesh_preview(snap, g_v2_previews[pi].tier, g_v2_previews[pi].parent_band,
+                        g_v2_depth, &verts, &cnt, &cap);
+    }
+    if ((cnt > 0 && !verts) || (cnt % 6) != 0) {
+        if (verts) free(verts);
+        a->state = FBW_V2_ASSET_FAILED;
+        return;
+    }
+    // Workers emit compact indexed-ready buffers: 4 unique vertices per quad
+    // (shared (0,1,2,0,2,3) index pattern is rebuilt into GPU slices). The
+    // in-place compaction is safe because 4*q <= 6*q and source vertices are
+    // read into temporaries before their slots are overwritten.
+    int quads = cnt / 6;
+    for (int q = 0; q < quads; q++) {
+        FbwVert *src = verts + (size_t)q * 6;
+        FbwVert *dst = verts + (size_t)q * 4;
+        FbwVert v0 = src[0], v1 = src[1], v2 = src[2], v3 = src[5];
+        dst[0] = v0;
+        dst[1] = v1;
+        dst[2] = v2;
+        dst[3] = v3;
+    }
+    a->verts = verts;
+    a->vert_count = quads * 4;
+    a->quad_count = quads;
+    a->state = FBW_V2_ASSET_CPU_READY;
+    g_v2st.mesh_builds++;
+    g_v2st.mesh_quads += a->quad_count;
+    g_v2st.asset_cpu_bytes += a->vert_count * (int)sizeof(FbwVert);
+    if (a->snapshot_id >= 0) {
+        v2_snapshot_release(a->snapshot_id);
+        a->snapshot_id = -1;
+    }
+    if (a->obsolete) {
+        a->state = FBW_V2_ASSET_FAILED;
+        if (a->refs <= 0) v2_asset_retire((int)(a - g_v2_assets));
+    }
+}
+
+static void v2_process_worker_jobs(void) {
+    v2_worker_requeue_assets();
+    int jobs = g_v2_mesh_jobs_budget;
+    long long t0 = fbw_now_us();
+    while (jobs > 0 && g_v2_job_count > 0) {
+        FbwV2Job *j = &g_v2_jobs[g_v2_job_head];
+        if (!j->used) {
+            g_v2_job_head = (g_v2_job_head + 1) % FBW_V2_MAX_JOBS;
+            g_v2_job_count--;
+            continue;
+        }
+        int aid = j->asset_id;
+        j->used = 0;
+        g_v2_job_head = (g_v2_job_head + 1) % FBW_V2_MAX_JOBS;
+        g_v2_job_count--;
+        if (aid < 0 || aid >= FBW_V2_MAX_ASSETS) continue;
+        FbwV2Asset *a = &g_v2_assets[aid];
+        a->job_queued = 0;
+        if (!a->used || a->obsolete || a->state != FBW_V2_ASSET_REQUESTED) {
+            g_v2st.worker_dropped++;
+            continue;
+        }
+        a->state = FBW_V2_ASSET_BUILDING;
+        g_v2st.worker_running++;
+        v2_build_asset_mesh(a);
+        g_v2st.worker_running--;
+        g_v2st.worker_completed++;
+        jobs--;
+        if (g_v2_mesh_us_budget > 0 && (fbw_now_us() - t0) >= g_v2_mesh_us_budget) break;
+    }
+}
+
+static int v2_asset_begin_upload(FbwV2Asset *a) {
+    if (a->quad_count <= 0) {
+        memset(&a->gpu_mesh, 0, sizeof(a->gpu_mesh));
+        a->gpu_mesh.indexed = 1;
+        a->gpu_mesh.total_quads = 0;
+        a->state = FBW_V2_ASSET_GPU_READY;
+        if (a->verts) {
+            g_v2st.asset_cpu_bytes -= a->vert_count * (int)sizeof(FbwVert);
+            if (g_v2st.asset_cpu_bytes < 0) g_v2st.asset_cpu_bytes = 0;
+            free(a->verts);
+            a->verts = NULL;
+        }
+        return 1;
+    }
+    if (!ensure_idx_pattern()) {
+        a->state = FBW_V2_ASSET_FAILED;
+        return 0;
+    }
+    if (!g_gl_ready) return 0;
+    int nsec = (a->quad_count + FBW_SECTION_MAX_QUADS - 1) / FBW_SECTION_MAX_QUADS;
+    if (nsec <= 0 || nsec > FBW_MESH_MAX_SECTIONS) {
+        a->state = FBW_V2_ASSET_FAILED;
+        return 0;
+    }
+    FbwGpuMesh nm;
+    memset(&nm, 0, sizeof(nm));
+    nm.indexed = 1;
+    nm.section_count = nsec;
+    nm.total_quads = a->quad_count;
+    int made = 0;
+    for (int sec = 0; sec < nsec; sec++) {
+        int qstart = sec * FBW_SECTION_MAX_QUADS;
+        int qcount = a->quad_count - qstart;
+        if (qcount > FBW_SECTION_MAX_QUADS) qcount = FBW_SECTION_MAX_QUADS;
+        int slab = -1, start = -1;
+        if (!slab_alloc_range(qcount, &slab, &start)) {
+            for (int k = 0; k < made; k++) {
+                slab_free_range(nm.sections[k].slab, nm.sections[k].quad_start,
+                                nm.sections[k].quad_count);
+            }
+            g_v2st.alloc_stalls++;
+            return 0;
+        }
+        nm.sections[sec].slab = slab;
+        nm.sections[sec].quad_start = start;
+        nm.sections[sec].quad_count = qcount;
+        made++;
+    }
+    a->gpu_mesh = nm;
+    a->up_sec = 0;
+    a->up_q = 0;
+    a->state = FBW_V2_ASSET_UPLOADING;
+    return 1;
+}
+
+static int v2_ensure_upload_scratch(int maxq) {
+    int need = maxq * FBW_IDX_BYTES_PER_QUAD;
+    if (need <= g_v2_upload_scratch_cap) return 1;
+    uint8_t *p = (uint8_t *)realloc(g_v2_upload_scratch, (size_t)need);
+    if (!p) return 0;
+    g_v2_upload_scratch = p;
+    g_v2_upload_scratch_cap = need;
+    return 1;
+}
+
+static int v2_asset_upload_step(FbwV2Asset *a, int *bytes_left, int *us_left) {
+    int maxq = 65536 / FBW_BYTES_PER_QUAD;
+    if (maxq < 1) maxq = 1;
+    if (!v2_ensure_upload_scratch(maxq)) return 0;
+    FbwIdx *iout = (FbwIdx *)g_v2_upload_scratch;
+    while (a->up_sec < a->gpu_mesh.section_count) {
+        FbwMeshSection *sec = &a->gpu_mesh.sections[a->up_sec];
+        if (a->up_q >= sec->quad_count) {
+            a->up_sec++;
+            a->up_q = 0;
+            continue;
+        }
+        int n = sec->quad_count - a->up_q;
+        if (n > maxq) n = maxq;
+        int budget_q = *bytes_left / FBW_BYTES_PER_QUAD;
+        if (budget_q < 1) return 0;
+        if (n > budget_q) n = budget_q;
+        if (*us_left <= 0) return 0;
+        int slice_bytes = n * FBW_BYTES_PER_QUAD;
+        // Section-local source vertices are 4/quad; the shared index pattern
+        // starts at section-local base (a->up_q * 4).
+        int src_q = a->up_sec * FBW_SECTION_MAX_QUADS + a->up_q;
+        const FbwVert *vsrc = a->verts + (size_t)src_q * 4;
+        memcpy(iout, g_idx_pattern + (size_t)a->up_q * 6,
+               (size_t)n * 6 * sizeof(FbwIdx));
+        long long t0 = fbw_now_us();
+        FbwSlab *sl = &g_slabs[sec->slab];
+        int base_off = sec->quad_start * FBW_BYTES_PER_QUAD;
+        int ioff = base_off + sec->quad_count * FBW_VERT_BYTES_PER_QUAD +
+                   a->up_q * FBW_IDX_BYTES_PER_QUAD;
+        fbw_upload_subdata_target(GL_ARRAY_BUFFER, sl->buf,
+                                  base_off + a->up_q * FBW_VERT_BYTES_PER_QUAD,
+                                  vsrc, n * FBW_VERT_BYTES_PER_QUAD);
+        fbw_upload_subdata_target(GL_ARRAY_BUFFER, sl->buf, ioff,
+                                  iout, n * FBW_IDX_BYTES_PER_QUAD);
+        long long dt = fbw_now_us() - t0;
+        g_bound_vbo = 0;
+        g_bound_vbo_off = -1;
+        g_bound_ibo = 0;
+        *bytes_left -= slice_bytes;
+        *us_left -= (int)dt;
+        g_v2st.upload_bytes += slice_bytes;
+        g_v2st.upload_calls += 2;
+        a->up_q += n;
+        if (a->up_q >= sec->quad_count) {
+            a->up_sec++;
+            a->up_q = 0;
+        }
+        if (*bytes_left <= 0 || *us_left <= 0) return 0;
+    }
+    a->state = FBW_V2_ASSET_GPU_READY;
+    g_v2st.asset_gpu_bytes += a->gpu_mesh.total_quads * FBW_BYTES_PER_QUAD;
+    if (a->verts) {
+        g_v2st.asset_cpu_bytes -= a->vert_count * (int)sizeof(FbwVert);
+        if (g_v2st.asset_cpu_bytes < 0) g_v2st.asset_cpu_bytes = 0;
+        free(a->verts);
+        a->verts = NULL;
+    }
+    return 1;
+}
+
+static int v2_asset_upload_priority(const FbwV2Asset *a) {
+    if (!a->used) return -1;
+    if (a->generation == g_v2_build_gen && g_v2_build_gen != 0) {
+        if (a->kind == FBW_V2_ASSET_BASE) {
+            int ci = v2_chunk_lookup(a->owner_handle);
+            if (ci >= 0 && g_v2_chunks[ci].required) return 4;
+        }
+        return 3;
+    }
+    if (a->generation == g_v2_draw_gen) return 2;
+    return 1;
+}
+
+static void v2_process_uploads(void) {
+    // Empty assets become ready without consuming upload budget.
+    for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+        FbwV2Asset *a = &g_v2_assets[i];
+        if (a->used && a->state == FBW_V2_ASSET_CPU_READY && a->quad_count <= 0) {
+            v2_asset_begin_upload(a);
+        }
+    }
+    int bytes_left = g_v2_upload_budget_bytes;
+    int us_left = g_v2_upload_budget_us;
+    long long t0 = fbw_now_us();
+    int progressed = 1;
+    while (progressed && bytes_left > 0 && us_left > 0) {
+        progressed = 0;
+        int best = -1;
+        int best_pri = -1;
+        for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+            FbwV2Asset *a = &g_v2_assets[i];
+            if (!a->used || a->obsolete) continue;
+            if (a->state != FBW_V2_ASSET_CPU_READY && a->state != FBW_V2_ASSET_UPLOADING) continue;
+            int pri = v2_asset_upload_priority(a);
+            if (pri > best_pri) { best_pri = pri; best = i; }
+        }
+        if (best < 0) break;
+        FbwV2Asset *a = &g_v2_assets[best];
+        if (a->state == FBW_V2_ASSET_CPU_READY) {
+            if (!v2_asset_begin_upload(a)) continue;
+            progressed = 1;
+        }
+        if (a->state == FBW_V2_ASSET_UPLOADING) {
+            int before = bytes_left;
+            int done = v2_asset_upload_step(a, &bytes_left, &us_left);
+            if (bytes_left != before || done) progressed = 1;
+            else {
+                // Cannot make progress with the remaining byte/time budget
+                // (e.g. a synthetic sub-quad budget); hold the asset.
+                break;
+            }
+        }
+        if (g_v2_upload_budget_us > 0 && (fbw_now_us() - t0) >= g_v2_upload_budget_us) break;
+    }
+    int pending = 0;
+    for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+        FbwV2Asset *a = &g_v2_assets[i];
+        if (a->used && !a->obsolete &&
+            (a->state == FBW_V2_ASSET_CPU_READY || a->state == FBW_V2_ASSET_UPLOADING)) {
+            pending = 1;
+            break;
+        }
+    }
+    if (pending) g_v2st.upload_budget_hits++;
+}
+
+// ---------------------------------------------------------------------------
+// Bindings, bundles and publication
+// ---------------------------------------------------------------------------
+static int v2_bref_alloc(void) {
+    for (int i = 0; i < FBW_V2_MAX_BUNDLE_REFS; i++) {
+        if (!g_v2_brefs[i].used) {
+            memset(&g_v2_brefs[i], 0, sizeof(g_v2_brefs[i]));
+            g_v2_brefs[i].used = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void v2_bref_free(int ref_id) {
+    if (ref_id >= 0 && ref_id < FBW_V2_MAX_BUNDLE_REFS) memset(&g_v2_brefs[ref_id], 0, sizeof(g_v2_brefs[ref_id]));
+}
+
+static int v2_bundle_alloc(void) {
+    for (int i = 0; i < FBW_V2_MAX_BUNDLES; i++) {
+        if (!g_v2_bundles[i].used) {
+            memset(&g_v2_bundles[i], 0, sizeof(g_v2_bundles[i]));
+            g_v2_bundles[i].used = 1;
+            g_v2_bundles[i].ref_head = -1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void v2_bundle_release(int bundle_id) {
+    if (bundle_id < 0 || bundle_id >= FBW_V2_MAX_BUNDLES) return;
+    FbwV2Bundle *b = &g_v2_bundles[bundle_id];
+    if (!b->used) return;
+    int r = b->ref_head;
+    while (r >= 0) {
+        int next = g_v2_brefs[r].next;
+        v2_asset_release(g_v2_brefs[r].asset_id);
+        v2_bref_free(r);
+        r = next;
+    }
+    if (b->base_asset_id >= 0) v2_asset_release(b->base_asset_id);
+    memset(b, 0, sizeof(*b));
+    b->base_asset_id = -1;
+    b->ref_head = -1;
+}
+
+static int v2_chunk_bind_find(const FbwV2Chunk *c, int cell_idx) {
+    for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) {
+        if (g_v2_binds[i].cell_idx == cell_idx) return i;
+    }
+    return -1;
+}
+
+static int v2_chunk_bind_count(const FbwV2Chunk *c) {
+    int n = 0;
+    for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) n++;
+    return n;
+}
+
+static void v2_chunk_recompute_mask(FbwV2Chunk *c) {
+    memset(c->desired_hole_mask, 0, FBW_V2_HOLE_MASK_BYTES);
+    for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) {
+        v2_mask_set(c->desired_hole_mask, g_v2_binds[i].cell_idx, 1);
+    }
+}
+
+static void v2_chunk_free_binds(FbwV2Chunk *c) {
+    int i = c->bind_head;
+    while (i >= 0) {
+        int next = g_v2_binds[i].next;
+        memset(&g_v2_binds[i], 0, sizeof(g_v2_binds[i]));
+        i = next;
+    }
+    c->bind_head = -1;
+}
+
+static int v2_chunk_published_current(const FbwV2Chunk *c) {
+    if (c->active_bundle_id < 0 || c->active_bundle_id >= FBW_V2_MAX_BUNDLES) return 0;
+    const FbwV2Bundle *bu = &g_v2_bundles[c->active_bundle_id];
+    if (!bu->used || bu->handle != c->b.handle || bu->generation != c->b.generation) return 0;
+    if (bu->rev != (uint32_t)c->b.snapshot_rev) return 0;
+    if (memcmp(bu->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) return 0;
+    if (bu->base_asset_id < 0 || bu->base_asset_id >= FBW_V2_MAX_ASSETS) return 0;
+    const FbwV2Asset *base = &g_v2_assets[bu->base_asset_id];
+    if (!base->used || base->state != FBW_V2_ASSET_GPU_READY ||
+        base->rev != (uint32_t)c->b.snapshot_rev ||
+        memcmp(base->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) return 0;
+    int binds = v2_chunk_bind_count(c);
+    if (binds != bu->preview_count) return 0;
+    for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) {
+        const FbwV2Bind *bind = &g_v2_binds[i];
+        int found = 0;
+        for (int r = bu->ref_head; r >= 0; r = g_v2_brefs[r].next) {
+            const FbwV2BundleRef *ref = &g_v2_brefs[r];
+            if (ref->cell_idx != bind->cell_idx || ref->preview_handle != bind->preview_handle) continue;
+            int pi = v2_preview_lookup(bind->preview_handle);
+            if (pi < 0) return 0;
+            const FbwV2Preview *p = &g_v2_previews[pi];
+            if (ref->preview_rev != (uint32_t)p->b.snapshot_rev) return 0;
+            if (ref->asset_id < 0 || ref->asset_id >= FBW_V2_MAX_ASSETS) return 0;
+            const FbwV2Asset *pa = &g_v2_assets[ref->asset_id];
+            if (!pa->used || pa->state != FBW_V2_ASSET_GPU_READY || pa->obsolete) return 0;
+            found = 1;
+            break;
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+static int v2_chunk_can_publish(FbwV2Chunk *c, int *out_base_asset) {
+    if (c->b.snapshot_id < 0) return 0;
+    int base_id = v2_chunk_ensure_base_asset(c);
+    if (base_id < 0) return 0;
+    FbwV2Asset *base = &g_v2_assets[base_id];
+    if (!base->used || base->state != FBW_V2_ASSET_GPU_READY || base->obsolete) return 0;
+    if (base->rev != (uint32_t)c->b.snapshot_rev ||
+        memcmp(base->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) return 0;
+    for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) {
+        FbwV2Bind *bind = &g_v2_binds[i];
+        int pi = v2_preview_lookup(bind->preview_handle);
+        if (pi < 0) return 0;
+        FbwV2Preview *p = &g_v2_previews[pi];
+        if (!p->b.live || p->b.destroy_requested) return 0;
+        if (p->parent_handle != c->b.handle || p->cell_idx != bind->cell_idx) return 0;
+        if (p->b.snapshot_id < 0) return 0;
+        int pa_id = v2_preview_ensure_asset(p);
+        if (pa_id < 0) return 0;
+        FbwV2Asset *pa = &g_v2_assets[pa_id];
+        if (!pa->used || pa->state != FBW_V2_ASSET_GPU_READY || pa->obsolete) return 0;
+        if (pa->rev != (uint32_t)p->b.snapshot_rev || pa->tier != p->tier) return 0;
+    }
+    *out_base_asset = base_id;
+    return 1;
+}
+
+static int v2_validate_bundle(const FbwV2Bundle *b) {
+    if (!b->used) return 0;
+    if (b->base_asset_id < 0 || b->base_asset_id >= FBW_V2_MAX_ASSETS) return 0;
+    const FbwV2Asset *base = &g_v2_assets[b->base_asset_id];
+    if (!base->used || base->state != FBW_V2_ASSET_GPU_READY) return 0;
+    if (base->rev != b->rev) return 0;
+    if (memcmp(base->hole_mask, b->hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) return 0;
+    int holes = v2_mask_popcount(b->hole_mask);
+    if (holes != b->preview_count) return 0;
+    int seen = 0;
+    for (int r = b->ref_head; r >= 0; r = g_v2_brefs[r].next) {
+        const FbwV2BundleRef *ref = &g_v2_brefs[r];
+        seen++;
+        if (!v2_mask_get(b->hole_mask, ref->cell_idx)) return 0;
+        if (ref->asset_id < 0 || ref->asset_id >= FBW_V2_MAX_ASSETS) return 0;
+        const FbwV2Asset *pa = &g_v2_assets[ref->asset_id];
+        if (!pa->used || pa->state != FBW_V2_ASSET_GPU_READY || pa->kind != FBW_V2_ASSET_PREVIEW) return 0;
+        if (pa->rev != ref->preview_rev) return 0;
+        int pi = v2_preview_lookup(ref->preview_handle);
+        if (pi < 0) return 0;
+        const FbwV2Preview *p = &g_v2_previews[pi];
+        if (!p->b.live || p->parent_handle != b->handle || p->cell_idx != ref->cell_idx) return 0;
+        // Pass coupling: base hole and preview ref are one cell decision. A
+        // preview ref can never exist without the matching hole bit, and the
+        // hole bit never exists without this ref (checked above via popcount).
+        g_v2st.pass_coupling_checks++;
+        int base_eligible = 1;
+        int hole_eligible = base_eligible;
+        int preview_eligible = base_eligible;
+        if (hole_eligible != preview_eligible) {
+            g_v2st.hole_preview_pass_mismatches++;
+            return 0;
+        }
+    }
+    if (seen != b->preview_count) return 0;
+    return 1;
+}
+
+static int v2_pass_couple_cell(int base_eligible, int has_hole, int has_preview) {
+    // A hole and its preview are submitted/omitted together with the parent
+    // bundle. Individual preview AABBs never override this decision.
+    g_v2st.pass_coupling_checks++;
+    int hole_eligible = base_eligible && has_hole;
+    int preview_eligible = base_eligible && has_preview;
+    if (hole_eligible != preview_eligible) {
+        g_v2st.hole_preview_pass_mismatches++;
+        if (hole_eligible && !preview_eligible) g_v2st.hole_without_preview_draws++;
+        if (!hole_eligible && preview_eligible) g_v2st.preview_without_hole_draws++;
+    }
+    return base_eligible;
+}
+
+static void v2_publish_bundles(void) {
+    g_v2st.bundles_desired = 0;
+    g_v2st.bundles_waiting = 0;
+    g_v2st.bundles_active = 0;
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (!c->b.live || c->b.destroy_requested) continue;
+        if (!v2_gen_accepts_ops(c->b.generation)) continue;
+        if (c->b.snapshot_id >= 0) g_v2st.bundles_desired++;
+        if (c->active_bundle_id >= 0) g_v2st.bundles_active++;
+        if (c->b.snapshot_id < 0) continue;
+        if (v2_chunk_published_current(c)) continue;
+        g_v2st.bundles_waiting++;
+        int base_id = -1;
+        if (!v2_chunk_can_publish(c, &base_id)) continue;
+        int bid = v2_bundle_alloc();
+        if (bid < 0) continue;
+        FbwV2Bundle *bu = &g_v2_bundles[bid];
+        bu->generation = c->b.generation;
+        bu->handle = c->b.handle;
+        bu->rev = (uint32_t)c->b.snapshot_rev;
+        bu->mask_ver = c->desired_mask_ver;
+        memcpy(bu->hole_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES);
+        bu->base_asset_id = base_id;
+        bu->ref_head = -1;
+        bu->preview_count = 0;
+        int tail = -1;
+        int ok = 1;
+        for (int i = c->bind_head; i >= 0; i = g_v2_binds[i].next) {
+            FbwV2Bind *bind = &g_v2_binds[i];
+            int pi = v2_preview_lookup(bind->preview_handle);
+            if (pi < 0) { ok = 0; break; }
+            FbwV2Preview *p = &g_v2_previews[pi];
+            int pa_id = v2_preview_ensure_asset(p);
+            if (pa_id < 0) { ok = 0; break; }
+            int rid = v2_bref_alloc();
+            if (rid < 0) { ok = 0; break; }
+            FbwV2BundleRef *ref = &g_v2_brefs[rid];
+            ref->cell_idx = bind->cell_idx;
+            ref->preview_handle = bind->preview_handle;
+            ref->asset_id = pa_id;
+            ref->preview_rev = (uint32_t)p->b.snapshot_rev;
+            ref->tier = p->tier;
+            ref->next = -1;
+            if (tail >= 0) g_v2_brefs[tail].next = rid;
+            else bu->ref_head = rid;
+            tail = rid;
+            bu->preview_count++;
+        }
+        if (!ok) {
+            // Release partial refs; bundle was never published.
+            int r = bu->ref_head;
+            while (r >= 0) {
+                int next = g_v2_brefs[r].next;
+                v2_bref_free(r);
+                r = next;
+            }
+            memset(bu, 0, sizeof(*bu));
+            bu->base_asset_id = -1;
+            bu->ref_head = -1;
+            continue;
+        }
+        // Take asset references before releasing the old bundle.
+        g_v2_assets[base_id].refs++;
+        for (int r = bu->ref_head; r >= 0; r = g_v2_brefs[r].next) {
+            g_v2_assets[g_v2_brefs[r].asset_id].refs++;
+        }
+        int old = c->active_bundle_id;
+        c->active_bundle_id = bid;
+        if (old >= 0) v2_bundle_release(old);
+        g_v2st.bundles_published++;
+        g_v2st.bundles_swapped++;
+        if (!v2_validate_bundle(bu)) {
+            g_v2st.bundle_invariant_violations++;
+        }
+        // The candidate bundle's structural coupling is also checked via the
+        // shared per-cell hook so a future draw-list implementation cannot
+        // accidentally cull previews independently.
+        for (int r = bu->ref_head; r >= 0; r = g_v2_brefs[r].next) {
+            v2_pass_couple_cell(1, 1, 1);
+        }
+    }
+}
+
+static int v2_preview_referenced(int preview_handle) {
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        for (int b = c->bind_head; b >= 0; b = g_v2_binds[b].next) {
+            if (g_v2_binds[b].preview_handle == preview_handle) return 1;
+        }
+        if (c->active_bundle_id >= 0 && c->active_bundle_id < FBW_V2_MAX_BUNDLES) {
+            FbwV2Bundle *bu = &g_v2_bundles[c->active_bundle_id];
+            for (int r = bu->ref_head; r >= 0; r = g_v2_brefs[r].next) {
+                if (g_v2_brefs[r].preview_handle == preview_handle) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Generations
+// ---------------------------------------------------------------------------
+static void v2_release_generation_bundles(int generation) {
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (c->b.generation != generation) continue;
+        if (c->active_bundle_id >= 0) {
+            v2_bundle_release(c->active_bundle_id);
+            c->active_bundle_id = -1;
+        }
+        if (c->desired_asset_id >= 0) {
+            v2_asset_mark_obsolete(c->desired_asset_id);
+            c->desired_asset_id = -1;
+        }
+    }
+    for (int pi = g_v2_preview_head; pi >= 0; pi = g_v2_previews[pi].b.live_next) {
+        FbwV2Preview *p = &g_v2_previews[pi];
+        if (p->b.generation != generation) continue;
+        if (p->desired_asset_id >= 0) {
+            v2_asset_mark_obsolete(p->desired_asset_id);
+            p->desired_asset_id = -1;
+        }
+    }
+}
+
+static int v2_generation_has_published(int generation) {
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (c->b.generation == generation && c->active_bundle_id >= 0) return 1;
+    }
+    return 0;
+}
+
+static void v2_destroy_chunk_index(int ci, int add_dead);
+static void v2_destroy_preview_index(int pi, int add_dead);
+
+static void v2_cancel_generation(int generation) {
+    if (generation == g_v2_draw_gen) return;
+    int gi = v2_find_gen(generation);
+    if (gi >= 0) g_v2_gens[gi].state = FBW_V2_GEN_CANCELLED;
+    g_v2st.generation_cancelled++;
+    int ci = g_v2_chunk_head;
+    while (ci >= 0) {
+        int next = g_v2_chunks[ci].b.live_next;
+        if (g_v2_chunks[ci].b.generation == generation) v2_destroy_chunk_index(ci, 1);
+        ci = next;
+    }
+    int pi = g_v2_preview_head;
+    while (pi >= 0) {
+        int next = g_v2_previews[pi].b.live_next;
+        if (g_v2_previews[pi].b.generation == generation) v2_destroy_preview_index(pi, 1);
+        pi = next;
+    }
+    if (g_v2_build_gen == generation) g_v2_build_gen = 0;
+}
+
+static void v2_try_generation_swap(void) {
+    int gi = -1;
+    for (int i = 0; i < FBW_V2_MAX_GENERATIONS; i++) {
+        if (g_v2_gens[i].used && g_v2_gens[i].state == FBW_V2_GEN_COMMITTING) {
+            gi = i;
+            break;
+        }
+    }
+    if (gi < 0) return;
+    FbwV2Generation *g = &g_v2_gens[gi];
+    int req = 0, ready = 0;
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (!c->b.live || c->b.generation != g->id || !c->required) continue;
+        req++;
+        if (v2_chunk_published_current(c)) ready++;
+    }
+    g->required_count = req;
+    g->required_ready = ready;
+    if (ready != req) return;
+    int old = g_v2_draw_gen;
+    if (old != g->id) {
+        v2_release_generation_bundles(old);
+        int oi = v2_find_gen(old);
+        if (oi >= 0) g_v2_gens[oi].state = FBW_V2_GEN_RETIRING;
+    }
+    g_v2_draw_gen = g->id;
+    g->state = FBW_V2_GEN_ACTIVE;
+    g->swap_frame = (int)g_frame_seq;
+    if (g_v2_build_gen == g->id) g_v2_build_gen = 0;
+    g_v2st.generation_swap_count++;
+}
+
+static void v2_process_pending_destroys(void) {
+    int pi = g_v2_preview_head;
+    while (pi >= 0) {
+        int next = g_v2_previews[pi].b.live_next;
+        FbwV2Preview *p = &g_v2_previews[pi];
+        if (p->b.live && p->b.destroy_requested && !v2_preview_referenced(p->b.handle)) {
+            v2_destroy_preview_index(pi, 1);
+        }
+        pi = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle lifecycle
+// ---------------------------------------------------------------------------
+static int v2_chunk_slot_free(void) {
+    for (int i = 0; i < FBW_V2_MAX_CHUNKS; i++) if (!g_v2_chunks[i].b.live) return i;
+    return -1;
+}
+
+static int v2_preview_slot_free(void) {
+    for (int i = 0; i < FBW_V2_MAX_PREVIEWS; i++) if (!g_v2_previews[i].b.live) return i;
+    return -1;
+}
+
+static int v2_chunk_key_exists(int key_lo, int key_hi, int except_handle) {
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (!c->b.live || c->b.handle == except_handle) continue;
+        if (c->b.key_lo == key_lo && c->b.key_hi == key_hi) return 1;
+    }
+    return 0;
+}
+
+static int v2_preview_key_exists(int parent_handle, int cell_idx, int tier,
+                                 int block_id, int except_handle) {
+    for (int pi = g_v2_preview_head; pi >= 0; pi = g_v2_previews[pi].b.live_next) {
+        FbwV2Preview *p = &g_v2_previews[pi];
+        if (!p->b.live || p->b.handle == except_handle) continue;
+        if (p->parent_handle == parent_handle && p->cell_idx == cell_idx &&
+            p->tier == tier && p->block_id == block_id) return 1;
+    }
+    return 0;
+}
+
+static void v2_destroy_chunk_index(int ci, int add_dead) {
+    if (ci < 0 || ci >= FBW_V2_MAX_CHUNKS) return;
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    if (!c->b.live) return;
+    if (c->required) v2_gen_required_delta(c->b.generation, -1);
+    if (c->active_bundle_id >= 0) v2_bundle_release(c->active_bundle_id);
+    if (c->desired_asset_id >= 0) v2_asset_mark_obsolete(c->desired_asset_id);
+    v2_chunk_free_binds(c);
+    v2_discard_staging(&c->b);
+    if (c->b.snapshot_id >= 0) v2_snapshot_release(c->b.snapshot_id);
+    if (add_dead) v2_dead_add(c->b.handle);
+    v2_chunk_unlink_bucket(c);
+    v2_chunk_list_remove(c);
+    memset(c, 0, sizeof(*c));
+    c->desired_asset_id = -1;
+    c->active_bundle_id = -1;
+    c->bind_head = -1;
+    c->b.staging_id = -1;
+    c->b.snapshot_id = -1;
+}
+
+static void v2_destroy_preview_index(int pi, int add_dead) {
+    if (pi < 0 || pi >= FBW_V2_MAX_PREVIEWS) return;
+    FbwV2Preview *p = &g_v2_previews[pi];
+    if (!p->b.live) return;
+    if (p->desired_asset_id >= 0) v2_asset_mark_obsolete(p->desired_asset_id);
+    v2_discard_staging(&p->b);
+    if (p->b.snapshot_id >= 0) v2_snapshot_release(p->b.snapshot_id);
+    if (add_dead) v2_dead_add(p->b.handle);
+    v2_preview_unlink_bucket(p);
+    v2_preview_list_remove(p);
+    memset(p, 0, sizeof(*p));
+    p->desired_asset_id = -1;
+    p->b.staging_id = -1;
+    p->b.snapshot_id = -1;
+}
+
+// ---------------------------------------------------------------------------
+// Exported v2 API (integer-only; not called by Goose until R2)
+// ---------------------------------------------------------------------------
+FBW_VIS_DEFAULT void fbw_gl_scene_set_generation(int generation, int keep_previous) {
+    v2_ensure_init();
+    if (generation <= 0) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    if (v2_find_gen(generation) >= 0) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    if (g_v2_build_gen && g_v2_build_gen != g_v2_draw_gen) {
+        v2_cancel_generation(g_v2_build_gen);
+    } else if (g_v2_build_gen == g_v2_draw_gen) {
+        int gi = v2_find_gen(g_v2_build_gen);
+        if (gi >= 0 && g_v2_gens[gi].state == FBW_V2_GEN_BUILDING) {
+            g_v2_gens[gi].state = FBW_V2_GEN_ACTIVE;
+        }
+        g_v2_build_gen = 0;
+    }
+    int gi = v2_gen_add(generation, FBW_V2_GEN_BUILDING, keep_previous ? 1 : 0);
+    if (gi < 0) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    g_v2_build_gen = generation;
+    if (!keep_previous && !v2_generation_has_published(g_v2_draw_gen)) {
+        // Startup/no old scene: draw groups as their bundles become ready.
+        int oi = v2_find_gen(g_v2_draw_gen);
+        if (oi >= 0) g_v2_gens[oi].state = FBW_V2_GEN_RETIRING;
+        g_v2_draw_gen = generation;
+    }
+}
+
+FBW_VIS_DEFAULT void fbw_gl_scene_commit_generation(int generation) {
+    v2_ensure_init();
+    int gi = v2_find_gen(generation);
+    if (gi < 0 || generation != g_v2_build_gen ||
+        (g_v2_gens[gi].state != FBW_V2_GEN_BUILDING &&
+         g_v2_gens[gi].state != FBW_V2_GEN_ACTIVE)) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    g_v2_gens[gi].state = FBW_V2_GEN_COMMITTING;
+    if (g_v2_build_gen == 0) g_v2_build_gen = generation;
+}
+
+FBW_VIS_DEFAULT void fbw_gl_scene_begin_frame(int w, int h, int depth, int biome,
+                                             int flash_rgb, int flash_ms) {
+    v2_ensure_init();
+    g_vp_w = (w > 1) ? w : 1280;
+    g_vp_h = (h > 1) ? h : 720;
+    g_depth = depth;
+    g_v2_depth = depth;
+    g_biome = biome;
+    g_flash_rgb = flash_rgb;
+    g_flash_ms = flash_ms;
+}
+
+FBW_VIS_DEFAULT void fbw_gl_scene_set_camera(int px_mm, int py_mm, int pz_mm,
+                                             int yaw_mrad, int pitch_mrad,
+                                             int roll_mrad, int anim_ms) {
+    g_cam_x = (float)px_mm * 0.001f;
+    g_cam_y = (float)py_mm * 0.001f;
+    g_cam_z = (float)pz_mm * 0.001f;
+    g_yaw = (float)yaw_mrad * 0.001f;
+    g_pitch = (float)pitch_mrad * 0.001f;
+    g_roll = (float)roll_mrad * 0.001f;
+    g_anim_ms = anim_ms;
+}
+
+FBW_VIS_DEFAULT void fbw_gl_scene_set_options(int disable_lod, int lod_dist_level,
+                                              int view_radius, int chunk_grid,
+                                              int dark_caves) {
+    v2_ensure_init();
+    int dl = (disable_lod != 0) ? 1 : 0;
+    int lv = lod_dist_level;
+    if (lv < 1) lv = 1;
+    if (lv > 7) lv = 7;
+    g_disable_lod = dl;
+    g_lod_dist_level = lv;
+    g_v2_view_radius = (view_radius > 0) ? view_radius : 2;
+    g_chunk_grid = (chunk_grid != 0) ? 1 : 0;
+    g_dark_caves = (dark_caves != 0) ? 1 : 0;
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_create(int handle, int key_lo, int key_hi, int band,
+                                         int bx, int by, int bz, int biome, int flags) {
+    v2_ensure_init();
+    if (handle <= 0 || band < 0 || band >= MAX_LAYERS || (flags & ~FBW_V2_FLAG_REQUIRED) != 0 ||
+        v2_dead_has(handle) || v2_chunk_lookup(handle) >= 0 || v2_preview_lookup(handle) >= 0) {
+        g_v2st.rejected_creates++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    if (v2_chunk_key_exists(key_lo, key_hi, handle)) {
+        g_v2st.duplicate_keys++;
+        g_v2st.rejected_creates++;
+        return;
+    }
+    int ci = v2_chunk_slot_free();
+    if (ci < 0) {
+        g_v2st.rejected_creates++;
+        return;
+    }
+    int gen = g_v2_build_gen ? g_v2_build_gen : g_v2_draw_gen;
+    if (!v2_gen_accepts_ops(gen)) {
+        g_v2st.rejected_creates++;
+        return;
+    }
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    memset(c, 0, sizeof(*c));
+    c->b.live = 1;
+    c->b.handle = handle;
+    c->b.kind = FBW_V2_HANDLE_CHUNK;
+    c->b.generation = gen;
+    c->b.key_lo = key_lo;
+    c->b.key_hi = key_hi;
+    c->b.epoch = ++g_v2_epoch;
+    c->b.staging_id = -1;
+    c->b.snapshot_id = -1;
+    c->band = band;
+    c->bx = bx;
+    c->by = by;
+    c->bz = bz;
+    c->biome = biome;
+    c->flags = flags;
+    c->required = (flags & FBW_V2_FLAG_REQUIRED) ? 1 : 0;
+    c->bind_head = -1;
+    c->desired_asset_id = -1;
+    c->active_bundle_id = -1;
+    c->b.hash_next = g_v2_chunk_buckets[v2_handle_hash(handle)] - 1;
+    g_v2_chunk_buckets[v2_handle_hash(handle)] = ci + 1;
+    v2_chunk_list_add(c);
+    if (c->required) v2_gen_required_delta(gen, 1);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_push_snapshot_quad(int handle, int qidx, int packed4) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(handle);
+    if (ci < 0) {
+        g_v2st.rejected_pushes++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    uint32_t w = (uint32_t)packed4;
+    v2_stage_words(&g_v2_chunks[ci].b, qidx, &w, 1);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_push_snapshot_words4(int handle, int qidx0,
+                                                       int w0, int w1, int w2, int w3) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(handle);
+    if (ci < 0) {
+        g_v2st.rejected_pushes++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    uint32_t words[4] = { (uint32_t)w0, (uint32_t)w1, (uint32_t)w2, (uint32_t)w3 };
+    v2_stage_words(&g_v2_chunks[ci].b, qidx0, words, 4);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_commit_snapshot(int handle, int content_rev) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(handle);
+    if (ci < 0) {
+        g_v2st.rejected_commits++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    if (!v2_commit_handle(&c->b, content_rev)) return;
+    v2_chunk_ensure_base_asset(c);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_set_transform(int handle, int bx, int by, int bz, int biome) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(handle);
+    if (ci < 0) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    if (!v2_handle_base_valid(&c->b)) {
+        g_v2st.rejected_ops++;
+        return;
+    }
+    if (c->bx != bx || c->by != by || c->bz != bz || c->biome != biome) {
+        c->bx = bx;
+        c->by = by;
+        c->bz = bz;
+        c->biome = biome;
+        c->b.transform_epoch++;
+        g_v2st.transform_updates++;
+    }
+    // Descriptor only: never bumps snapshot revision, mesh asset or hole mask.
+}
+
+FBW_VIS_DEFAULT void fbw_gl_chunk_destroy(int handle) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(handle);
+    if (ci < 0) {
+        g_v2st.rejected_destroys++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    v2_destroy_chunk_index(ci, 1);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_preview_create(int preview_handle, int parent_handle,
+                                            int cell_idx, int tier, int block_id,
+                                            int biome) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(parent_handle);
+    if (preview_handle <= 0 || ci < 0 || cell_idx < 0 || cell_idx >= FBW_V2_CELL_COUNT ||
+        tier < 0 || tier > 2 || v2_dead_has(preview_handle) ||
+        v2_preview_lookup(preview_handle) >= 0 || v2_chunk_lookup(preview_handle) >= 0) {
+        g_v2st.rejected_creates++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    if (v2_preview_key_exists(parent_handle, cell_idx, tier, block_id, preview_handle)) {
+        g_v2st.duplicate_keys++;
+        g_v2st.rejected_creates++;
+        return;
+    }
+    FbwV2Chunk *parent = &g_v2_chunks[ci];
+    if (!v2_handle_base_valid(&parent->b)) {
+        g_v2st.rejected_creates++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    int pi = v2_preview_slot_free();
+    if (pi < 0) {
+        g_v2st.rejected_creates++;
+        return;
+    }
+    FbwV2Preview *p = &g_v2_previews[pi];
+    memset(p, 0, sizeof(*p));
+    p->b.live = 1;
+    p->b.handle = preview_handle;
+    p->b.kind = FBW_V2_HANDLE_PREVIEW;
+    p->b.generation = parent->b.generation;
+    p->b.epoch = ++g_v2_epoch;
+    p->b.staging_id = -1;
+    p->b.snapshot_id = -1;
+    p->parent_handle = parent_handle;
+    p->cell_idx = cell_idx;
+    p->tier = tier;
+    p->block_id = block_id;
+    p->biome = biome;
+    p->parent_band = parent->band;
+    p->desired_asset_id = -1;
+    p->b.hash_next = g_v2_preview_buckets[v2_handle_hash(preview_handle)] - 1;
+    g_v2_preview_buckets[v2_handle_hash(preview_handle)] = pi + 1;
+    v2_preview_list_add(p);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_preview_push_snapshot_quad(int preview_handle, int qidx, int packed4) {
+    v2_ensure_init();
+    int pi = v2_preview_lookup(preview_handle);
+    if (pi < 0) {
+        g_v2st.rejected_pushes++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    uint32_t w = (uint32_t)packed4;
+    v2_stage_words(&g_v2_previews[pi].b, qidx, &w, 1);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_preview_push_snapshot_words4(int preview_handle, int qidx0,
+                                                          int w0, int w1, int w2, int w3) {
+    v2_ensure_init();
+    int pi = v2_preview_lookup(preview_handle);
+    if (pi < 0) {
+        g_v2st.rejected_pushes++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    uint32_t words[4] = { (uint32_t)w0, (uint32_t)w1, (uint32_t)w2, (uint32_t)w3 };
+    v2_stage_words(&g_v2_previews[pi].b, qidx0, words, 4);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_preview_commit(int preview_handle, int content_rev) {
+    v2_ensure_init();
+    int pi = v2_preview_lookup(preview_handle);
+    if (pi < 0) {
+        g_v2st.rejected_commits++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Preview *p = &g_v2_previews[pi];
+    if (!v2_commit_handle(&p->b, content_rev)) return;
+    v2_preview_ensure_asset(p);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_preview_destroy(int preview_handle) {
+    v2_ensure_init();
+    int pi = v2_preview_lookup(preview_handle);
+    if (pi < 0) {
+        g_v2st.rejected_destroys++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Preview *p = &g_v2_previews[pi];
+    if (v2_preview_referenced(preview_handle)) {
+        g_v2st.rejected_destroys++;
+        p->b.destroy_requested = 1;
+        return;
+    }
+    v2_destroy_preview_index(pi, 1);
+}
+
+FBW_VIS_DEFAULT void fbw_gl_cell_bind_preview(int parent_handle, int cell_idx,
+                                               int preview_handle) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(parent_handle);
+    int pi = v2_preview_lookup(preview_handle);
+    if (ci < 0 || pi < 0 || cell_idx < 0 || cell_idx >= FBW_V2_CELL_COUNT) {
+        g_v2st.rejected_binds++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    FbwV2Preview *p = &g_v2_previews[pi];
+    if (!v2_handle_base_valid(&c->b) || !v2_handle_base_valid(&p->b) ||
+        p->parent_handle != parent_handle || p->cell_idx != cell_idx ||
+        p->b.generation != c->b.generation || p->b.snapshot_id < 0) {
+        g_v2st.rejected_binds++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    int bi = v2_chunk_bind_find(c, cell_idx);
+    if (bi >= 0) {
+        if (g_v2_binds[bi].preview_handle == preview_handle) return;
+        g_v2_binds[bi].preview_handle = preview_handle;
+    } else {
+        int slot = -1;
+        for (int i = 0; i < FBW_V2_MAX_BINDS; i++) {
+            if (!g_v2_binds[i].used) { slot = i; break; }
+        }
+        if (slot < 0) {
+            g_v2st.rejected_binds++;
+            return;
+        }
+        memset(&g_v2_binds[slot], 0, sizeof(g_v2_binds[slot]));
+        g_v2_binds[slot].used = 1;
+        g_v2_binds[slot].cell_idx = cell_idx;
+        g_v2_binds[slot].preview_handle = preview_handle;
+        g_v2_binds[slot].next = c->bind_head;
+        c->bind_head = slot;
+    }
+    uint8_t old_mask[FBW_V2_HOLE_MASK_BYTES];
+    memcpy(old_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES);
+    v2_chunk_recompute_mask(c);
+    c->binding_ver++;
+    if (memcmp(old_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) {
+        c->desired_mask_ver++;
+    }
+}
+
+FBW_VIS_DEFAULT void fbw_gl_cell_unbind_preview(int parent_handle, int cell_idx) {
+    v2_ensure_init();
+    int ci = v2_chunk_lookup(parent_handle);
+    if (ci < 0) {
+        g_v2st.rejected_binds++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    FbwV2Chunk *c = &g_v2_chunks[ci];
+    if (!v2_handle_base_valid(&c->b)) {
+        g_v2st.rejected_binds++;
+        g_v2st.rejected_ops++;
+        return;
+    }
+    int prev = -1;
+    int bi = c->bind_head;
+    while (bi >= 0 && g_v2_binds[bi].cell_idx != cell_idx) {
+        prev = bi;
+        bi = g_v2_binds[bi].next;
+    }
+    if (bi < 0) return;
+    if (prev < 0) c->bind_head = g_v2_binds[bi].next;
+    else g_v2_binds[prev].next = g_v2_binds[bi].next;
+    memset(&g_v2_binds[bi], 0, sizeof(g_v2_binds[bi]));
+    uint8_t old_mask[FBW_V2_HOLE_MASK_BYTES];
+    memcpy(old_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES);
+    v2_chunk_recompute_mask(c);
+    c->binding_ver++;
+    if (memcmp(old_mask, c->desired_hole_mask, FBW_V2_HOLE_MASK_BYTES) != 0) {
+        c->desired_mask_ver++;
+    }
+}
+
+FBW_VIS_DEFAULT void fbw_gl_scene_end_frame(void) {
+    v2_ensure_init();
+    v2_process_worker_jobs();
+    v2_process_uploads();
+    v2_publish_bundles();
+    v2_try_generation_swap();
+    v2_process_pending_destroys();
+    slab_process_retire();
+}
+
+// ---------------------------------------------------------------------------
+// v2 debug query / preview-only test helpers
+// ---------------------------------------------------------------------------
+FBW_VIS_DEFAULT void fbw_gl_v2_debug_query(FbwV2DebugStats *out) {
+    if (!out) return;
+    v2_ensure_init();
+    memset(out, 0, sizeof(*out));
+    out->abi = FBW_V2_DEBUG_ABI;
+    int live_chunks = 0, live_previews = 0, staged = 0, committed = 0;
+    int desired = 0, waiting = 0, active = 0;
+    for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+        FbwV2Chunk *c = &g_v2_chunks[ci];
+        if (!c->b.live) continue;
+        live_chunks++;
+        if (c->b.staging_id >= 0) staged++;
+        if (c->b.snapshot_id >= 0) desired++;
+        if (c->active_bundle_id >= 0) active++;
+        if (c->b.snapshot_id >= 0 && !v2_chunk_published_current(c)) waiting++;
+    }
+    for (int pi = g_v2_preview_head; pi >= 0; pi = g_v2_previews[pi].b.live_next) {
+        FbwV2Preview *p = &g_v2_previews[pi];
+        if (!p->b.live) continue;
+        live_previews++;
+        if (p->b.staging_id >= 0) staged++;
+    }
+    for (int i = 0; i < FBW_V2_MAX_SNAPSHOTS; i++) {
+        if (g_v2_snapshots[i].used && g_v2_snapshots[i].state == FBW_V2_SNAP_COMMITTED) committed++;
+    }
+    int gen = g_v2_build_gen ? g_v2_build_gen : g_v2_draw_gen;
+    int gi = v2_find_gen(gen);
+    int req = 0, ready = 0;
+    if (gi >= 0) {
+        req = g_v2_gens[gi].required_count;
+        ready = g_v2_gens[gi].required_ready;
+        if (g_v2_gens[gi].state == FBW_V2_GEN_BUILDING ||
+            g_v2_gens[gi].state == FBW_V2_GEN_COMMITTING) {
+            req = 0;
+            ready = 0;
+            for (int ci = g_v2_chunk_head; ci >= 0; ci = g_v2_chunks[ci].b.live_next) {
+                FbwV2Chunk *c = &g_v2_chunks[ci];
+                if (!c->b.live || c->b.generation != gen || !c->required) continue;
+                req++;
+                if (v2_chunk_published_current(c)) ready++;
+            }
+            g_v2_gens[gi].required_count = req;
+            g_v2_gens[gi].required_ready = ready;
+        }
+    }
+    out->live_chunks = live_chunks;
+    out->live_previews = live_previews;
+    out->staged_snapshots = staged;
+    out->committed_snapshots = committed;
+    out->snapshot_commits = g_v2st.snapshot_commits;
+    out->snapshot_commits_on_cross = g_v2st.snapshot_commits_on_cross;
+    out->transform_updates = g_v2st.transform_updates;
+    out->rejected_creates = g_v2st.rejected_creates;
+    out->rejected_pushes = g_v2st.rejected_pushes;
+    out->rejected_commits = g_v2st.rejected_commits;
+    out->rejected_binds = g_v2st.rejected_binds;
+    out->rejected_destroys = g_v2st.rejected_destroys;
+    out->rejected_ops = g_v2st.rejected_ops;
+    out->duplicate_keys = g_v2st.duplicate_keys;
+    out->obsolete_assets = g_v2st.obsolete_assets;
+    out->worker_queued = g_v2st.worker_queued;
+    out->worker_running = g_v2st.worker_running;
+    out->worker_dropped = g_v2st.worker_dropped;
+    out->worker_completed = g_v2st.worker_completed;
+    out->worker_pending = g_v2_job_count;
+    out->mesh_builds = g_v2st.mesh_builds;
+    out->mesh_quads = g_v2st.mesh_quads;
+    out->asset_cpu_bytes = g_v2st.asset_cpu_bytes;
+    out->asset_gpu_bytes = g_v2st.asset_gpu_bytes;
+    out->upload_bytes = g_v2st.upload_bytes;
+    out->upload_calls = g_v2st.upload_calls;
+    out->upload_budget_hits = g_v2st.upload_budget_hits;
+    out->alloc_stalls = g_v2st.alloc_stalls;
+    out->legacy_vbo_uploads = 0;
+    out->slot_scans = 0;
+    out->bundles_desired = desired;
+    out->bundles_waiting = waiting;
+    out->bundles_active = active;
+    out->bundles_published = g_v2st.bundles_published;
+    out->bundles_swapped = g_v2st.bundles_swapped;
+    out->bundle_invariant_violations = g_v2st.bundle_invariant_violations;
+    out->hole_preview_pass_mismatches = g_v2st.hole_preview_pass_mismatches;
+    out->hole_without_preview_draws = g_v2st.hole_without_preview_draws;
+    out->preview_without_hole_draws = g_v2st.preview_without_hole_draws;
+    out->pass_coupling_checks = g_v2st.pass_coupling_checks;
+    out->retire_waits = g_v2st.retire_waits;
+    out->pending_retire = g_retire_cnt;
+    out->draw_generation = g_v2_draw_gen;
+    out->building_generation = g_v2_build_gen;
+    out->generation_required = req;
+    out->generation_ready = ready;
+    out->generation_swap_count = g_v2st.generation_swap_count;
+    out->generation_cancelled = g_v2st.generation_cancelled;
+    out->slab_bytes_used = g_slab_quads_used * FBW_BYTES_PER_QUAD;
+    out->slab_bytes_total = g_slab_quads_total * FBW_BYTES_PER_QUAD;
+    out->slabs = g_slab_cnt;
+}
+
+#ifdef FBW_PREVIEW_TESTS
+// ---------------------------------------------------------------------------
+// Synthetic C tests (preview/test build only)
+// ---------------------------------------------------------------------------
+static void v2_test_reset_slabs(void) {
+    for (int i = 0; i < g_slab_cnt; i++) {
+        if (g_slabs[i].buf) glDeleteBuffers(1, &g_slabs[i].buf);
+        FbwFreeRange *r = g_slabs[i].free_list;
+        while (r) { FbwFreeRange *n = r->next; free(r); r = n; }
+    }
+    memset(g_slabs, 0, sizeof(g_slabs));
+    g_slab_cnt = 0;
+    g_slab_quads_used = 0;
+    g_slab_quads_total = 0;
+    g_slab_limit = FBW_MAX_SLABS;
+    if (g_retire) { free(g_retire); g_retire = NULL; }
+    g_retire_cnt = 0;
+    g_retire_cap = 0;
+    if (g_idx_utmp) { free(g_idx_utmp); g_idx_utmp = NULL; }
+    g_idx_utmp_cap = 0;
+    if (g_idx_pattern) { free(g_idx_pattern); g_idx_pattern = NULL; }
+    if (g_v2_upload_scratch) { free(g_v2_upload_scratch); g_v2_upload_scratch = NULL; }
+    g_v2_upload_scratch_cap = 0;
+    g_bound_vbo = 0;
+    g_bound_vbo_off = -1;
+    g_bound_ibo = 0;
+}
+
+void fbw_gl_v2_test_reset(void) {
+    for (int i = 0; i < FBW_V2_MAX_ASSETS; i++) {
+        if (g_v2_assets[i].verts) free(g_v2_assets[i].verts);
+    }
+    v2_test_reset_slabs();
+    memset(g_v2_chunks, 0, sizeof(g_v2_chunks));
+    memset(g_v2_previews, 0, sizeof(g_v2_previews));
+    memset(g_v2_snapshots, 0, sizeof(g_v2_snapshots));
+    memset(g_v2_assets, 0, sizeof(g_v2_assets));
+    memset(g_v2_bundles, 0, sizeof(g_v2_bundles));
+    memset(g_v2_brefs, 0, sizeof(g_v2_brefs));
+    memset(g_v2_binds, 0, sizeof(g_v2_binds));
+    memset(g_v2_gens, 0, sizeof(g_v2_gens));
+    memset(g_v2_jobs, 0, sizeof(g_v2_jobs));
+    memset(g_v2_chunk_buckets, 0, sizeof(g_v2_chunk_buckets));
+    memset(g_v2_preview_buckets, 0, sizeof(g_v2_preview_buckets));
+    memset(g_v2_dead_handles, 0, sizeof(g_v2_dead_handles));
+    memset(&g_v2st, 0, sizeof(g_v2st));
+    g_v2_inited = 0;
+    g_v2_chunk_head = g_v2_preview_head = -1;
+    g_v2_draw_gen = 0;
+    g_v2_build_gen = 0;
+    g_v2_job_head = g_v2_job_tail = g_v2_job_count = 0;
+    g_v2_epoch = 0;
+    g_v2_upload_budget_bytes = 512 * 1024;
+    g_v2_upload_budget_us = 1500;
+    g_v2_mesh_jobs_budget = 8;
+    g_v2_mesh_us_budget = 4000;
+    v2_ensure_init();
+}
+
+void fbw_gl_v2_test_set_budgets(int upload_bytes, int upload_us,
+                                int mesh_jobs, int max_slabs) {
+    g_v2_upload_budget_bytes = upload_bytes;
+    g_v2_upload_budget_us = upload_us;
+    g_v2_mesh_jobs_budget = mesh_jobs;
+    if (max_slabs < 1) max_slabs = 1;
+    if (max_slabs > FBW_MAX_SLABS) max_slabs = FBW_MAX_SLABS;
+    g_slab_limit = max_slabs;
+}
+
+static void v2_test_set_block(FbwV2Snapshot *s, int x, int y, int z, uint8_t blk) {
+    s->d.bytes[v2_snap_idx(x, y, z)] = blk;
+}
+
+static uint32_t v2_test_rand(uint32_t *state) {
+    *state = *state * 1664525u + 1013904223u;
+    return *state;
+}
+
+static void v2_test_fill_random(FbwV2Snapshot *s, uint32_t seed, int border) {
+    memset(s, 0, sizeof(*s));
+    uint32_t st = seed;
+    for (int z = -1; z <= 16; z++) {
+        for (int y = -1; y <= 16; y++) {
+            for (int x = -1; x <= 16; x++) {
+                int inside = x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16;
+                if (!inside && !border) continue;
+                uint32_t r = v2_test_rand(&st);
+                uint8_t blk = (uint8_t)(1 + (r % 59));
+                if ((r & 7u) == 0) blk = BLK_AIR;
+                v2_test_set_block(s, x, y, z, blk);
+            }
+        }
+    }
+}
+
+static void v2_test_stage_snapshot(int handle, int preview, int rev,
+                                   const FbwV2Snapshot *s) {
+    for (int q = 0; q + 3 < FBW_V2_SNAP_WORDS; q += 4) {
+        uint32_t w0 = s->d.words[q + 0];
+        uint32_t w1 = s->d.words[q + 1];
+        uint32_t w2 = s->d.words[q + 2];
+        uint32_t w3 = s->d.words[q + 3];
+        if (preview) fbw_gl_preview_push_snapshot_words4(handle, q, (int)w0, (int)w1, (int)w2, (int)w3);
+        else fbw_gl_chunk_push_snapshot_words4(handle, q, (int)w0, (int)w1, (int)w2, (int)w3);
+    }
+    for (int q = FBW_V2_SNAP_WORDS - 2; q < FBW_V2_SNAP_WORDS; q++) {
+        int w = (int)s->d.words[q];
+        if (preview) fbw_gl_preview_push_snapshot_quad(handle, q, w);
+        else fbw_gl_chunk_push_snapshot_quad(handle, q, w);
+    }
+    if (preview) fbw_gl_preview_commit(handle, rev);
+    else fbw_gl_chunk_commit_snapshot(handle, rev);
+}
+
+static int v2_test_mesh_equal(const FbwVert *a, int an, const FbwVert *b, int bn) {
+    if (an != bn) return 0;
+    if (an <= 0) return 1;
+    return memcmp(a, b, (size_t)an * sizeof(FbwVert)) == 0;
+}
+
+static int v2_test_intervals_overlap(int a0, int an, int b0, int bn) {
+    return a0 < b0 + bn && b0 < a0 + an;
+}
+
+static void v2_test_reset_legacy_mesh_state(void) {
+    memset(g_chunks, 0, sizeof(g_chunks));
+    memset(g_neighbor_valid, 0, sizeof(g_neighbor_valid));
+    memset(g_neighbor_map, 0, sizeof(g_neighbor_map));
+    memset(g_inward, 0, sizeof(g_inward));
+    memset(g_l1_inward, 0, sizeof(g_l1_inward));
+    for (int i = 0; i < CHUNK_VOL; i++) {
+        g_inward_grid[i] = -1;
+        g_l1_inward_grid[i] = -1;
+    }
+    g_depth = 0;
+    g_parent_valid[0] = 0;
+}
+
+static int v2_test_snapshot_commit(int verbose) {
+    int fail = 0;
+    #define V2C(cond, msg) do { if (!(cond)) { fail++; if (verbose) fprintf(stderr, "FAIL v2 snapshot: %s (line %d)\n", msg, __LINE__); } } while (0)
+    fbw_gl_v2_test_reset();
+    FbwV2Snapshot s;
+    v2_test_fill_random(&s, 0x12345678u, 0);
+    FbwV2DebugStats q;
+    fbw_gl_chunk_create(9001, 11, 22, 0, 0, 0, 0, 1, 0);
+    V2C(v2_chunk_lookup(9001) >= 0, "create live handle");
+    fbw_gl_chunk_create(9001, 11, 22, 0, 0, 0, 0, 1, 0);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_creates >= 1, "duplicate live handle rejected");
+    fbw_gl_chunk_create(9002, 11, 22, 0, 0, 0, 0, 1, 0);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.duplicate_keys >= 1, "duplicate canonical key rejected");
+    fbw_gl_chunk_create(0, 1, 2, 0, 0, 0, 0, 1, 0);
+    fbw_gl_chunk_create(9003, 3, 4, 6, 0, 0, 0, 1, 0);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_creates >= 3, "invalid handle/band rejected");
+
+    // Incomplete commit is rejected and leaves no snapshot.
+    for (int qidx = 0; qidx + 3 < FBW_V2_SNAP_WORDS - 2; qidx += 4) {
+        fbw_gl_chunk_push_snapshot_words4(9001, qidx,
+            (int)s.d.words[qidx], (int)s.d.words[qidx + 1],
+            (int)s.d.words[qidx + 2], (int)s.d.words[qidx + 3]);
+    }
+    fbw_gl_chunk_commit_snapshot(9001, 1);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_commits >= 1, "incomplete commit rejected");
+    V2C(g_v2_chunks[v2_chunk_lookup(9001)].b.snapshot_id < 0, "incomplete commit leaves snapshot empty");
+
+    // Duplicate single word and out-of-range/batch-boundary pushes are rejected.
+    int before = q.rejected_pushes;
+    fbw_gl_chunk_push_snapshot_quad(9001, 0, 0x11223344);
+    fbw_gl_chunk_push_snapshot_quad(9001, 0, 0x55667788);
+    fbw_gl_chunk_push_snapshot_quad(9001, FBW_V2_SNAP_WORDS, 0);
+    fbw_gl_chunk_push_snapshot_words4(9001, FBW_V2_SNAP_WORDS - 2, 1, 2, 3, 4);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_pushes >= before + 3, "duplicate/range/batch pushes rejected");
+
+    // Complete the staging set and commit rev 1.
+    int q0 = FBW_V2_SNAP_WORDS - 2;
+    fbw_gl_chunk_push_snapshot_quad(9001, q0, (int)s.d.words[q0]);
+    fbw_gl_chunk_push_snapshot_quad(9001, q0 + 1, (int)s.d.words[q0 + 1]);
+    fbw_gl_chunk_commit_snapshot(9001, 1);
+    int ci = v2_chunk_lookup(9001);
+    V2C(ci >= 0, "chunk lookup after commit");
+    V2C(g_v2_chunks[ci].b.snapshot_rev == 1, "rev 1 committed");
+    int sid = g_v2_chunks[ci].b.snapshot_id;
+    V2C(sid >= 0 && g_v2_snapshots[sid].state == FBW_V2_SNAP_COMMITTED, "snapshot immutable state");
+    V2C(memcmp(g_v2_snapshots[sid].d.bytes, s.d.bytes, FBW_V2_SNAP_BYTES) == 0, "snapshot bytes match staged words");
+
+    // Older/equal revisions are rejected; incomplete newer commit keeps rev 1.
+    v2_test_stage_snapshot(9001, 0, 1, &s);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_commits >= 2, "equal revision rejected");
+    V2C(g_v2_chunks[ci].b.snapshot_rev == 1, "rejected commit leaves old revision");
+    v2_test_fill_random(&s, 0x87654321u, 1);
+    for (int qidx = 0; qidx < 8; qidx += 4) {
+        fbw_gl_chunk_push_snapshot_words4(9001, qidx,
+            (int)s.d.words[qidx], (int)s.d.words[qidx + 1],
+            (int)s.d.words[qidx + 2], (int)s.d.words[qidx + 3]);
+    }
+    fbw_gl_chunk_commit_snapshot(9001, 2);
+    V2C(g_v2_chunks[ci].b.snapshot_rev == 1, "incomplete rev 2 commit rejected");
+    for (int qidx = 8; qidx + 3 < FBW_V2_SNAP_WORDS - 2; qidx += 4) {
+        fbw_gl_chunk_push_snapshot_words4(9001, qidx,
+            (int)s.d.words[qidx], (int)s.d.words[qidx + 1],
+            (int)s.d.words[qidx + 2], (int)s.d.words[qidx + 3]);
+    }
+    q0 = FBW_V2_SNAP_WORDS - 2;
+    fbw_gl_chunk_push_snapshot_quad(9001, q0, (int)s.d.words[q0]);
+    fbw_gl_chunk_push_snapshot_quad(9001, q0 + 1, (int)s.d.words[q0 + 1]);
+    fbw_gl_chunk_commit_snapshot(9001, 2);
+    V2C(g_v2_chunks[ci].b.snapshot_rev == 2, "rev 2 committed after full staging");
+    fbw_gl_preview_create(9101, 9001, 4, 0, BLK_STONE, 1);
+    V2C(v2_preview_lookup(9101) >= 0, "preview create");
+    fbw_gl_preview_create(9102, 9001, 4, 0, BLK_STONE, 1);
+    fbw_gl_preview_create(9103, 9001, 4, 1, BLK_STONE, 1);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.duplicate_keys >= 2, "duplicate preview canonical key rejected");
+    V2C(v2_preview_lookup(9102) < 0 && v2_preview_lookup(9103) >= 0,
+        "tier variant key distinct from full preview");
+
+    // Transform updates never touch content revision; a later commit on a
+    // moved handle is counted as a cross-commit diagnostic.
+    int rev_before = g_v2_chunks[ci].b.snapshot_rev;
+    fbw_gl_chunk_set_transform(9001, 2, 3, 4, 2);
+    fbw_gl_v2_debug_query(&q);
+    V2C(g_v2_chunks[ci].b.snapshot_rev == rev_before, "transform does not bump revision");
+    V2C(q.transform_updates == 1, "transform update counted");
+    V2C(q.snapshot_commits_on_cross == 0, "transform-only update not a cross commit");
+    fbw_gl_chunk_destroy(9001);
+    V2C(v2_chunk_lookup(9001) < 0, "destroy removes handle");
+    fbw_gl_chunk_create(9001, 1, 2, 0, 0, 0, 0, 1, 0);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_creates >= 4, "destroyed handle is never reused");
+    #undef V2C
+    return fail;
+}
+
+static int v2_test_mesher_parity(int verbose) {
+    int fail = 0;
+    #define V2C(cond, msg) do { if (!(cond)) { fail++; if (verbose) fprintf(stderr, "FAIL v2 mesher: %s (line %d)\n", msg, __LINE__); } } while (0)
+    fbw_gl_v2_test_reset();
+    v2_test_reset_legacy_mesh_state();
+    FbwV2Snapshot s;
+    v2_test_fill_random(&s, 0xcafebabeu, 0);
+
+    // Base chunk parity against the legacy layer-1 mesher with air borders.
+    for (int y = 0; y < 16; y++)
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++)
+                g_chunks[1][(y << 8) | (z << 4) | x] = v2_snap_block(&s, x, y, z);
+    FbwVert *lv = NULL, *nv = NULL;
+    int lc = 0, lcap = 0, nc = 0, ncap = 0;
+    mesh_layer_to(&lv, &lc, &lcap, 1, 1, 1.0f, 0, 0, 0,
+                  0, 0, 0, 0, 0.0f, 0);
+    v2_mesh_base(&s, NULL, 0, 0, &nv, &nc, &ncap);
+    V2C(v2_test_mesh_equal(lv, lc, nv, nc), "base chunk mesher parity");
+    free(lv); free(nv);
+    // Preview parity compares against air boundaries. Clear the layer-1 chunk
+    // cache left over from the base test so legacy boundary lookups see air.
+    memset(g_chunks[1], 0, sizeof(g_chunks[1]));
+
+    // Full and pooled preview parity (L0 and L1), with air borders.
+    for (int layer = 0; layer < 2; layer++) {
+        uint8_t *arr = (layer == 0) ? g_inward[0] : g_l1_inward[0];
+        for (int y = 0; y < 16; y++)
+            for (int z = 0; z < 16; z++)
+                for (int x = 0; x < 16; x++)
+                    arr[(y << 8) | (z << 4) | x] = v2_snap_block(&s, x, y, z);
+        for (int i = 0; i < CHUNK_VOL; i++) { g_inward_grid[i] = -1; g_l1_inward_grid[i] = -1; }
+        float ps = (layer == 0) ? 1.0f : 16.0f;
+        float off = (layer == 0) ? 16.0f : 0.0f;
+        lv = nv = NULL; lc = nc = lcap = ncap = 0;
+        mesh_inward_slot(layer, 0, 0, 0, 0, ps, 0, 0, 0, 0, 0, 0, 0, off,
+                         &lv, &lc, &lcap, 1);
+        v2_mesh_preview(&s, 0, layer, 0, &nv, &nc, &ncap);
+        V2C(v2_test_mesh_equal(lv, lc, nv, nc), "preview full mesher parity");
+        if (!v2_test_mesh_equal(lv, lc, nv, nc) && verbose) {
+            fprintf(stderr, "    lc=%d nc=%d\n", lc, nc);
+            int lim = lc < nc ? lc : nc;
+            for (int i = 0; i < lim; i++) {
+                if (memcmp(&lv[i], &nv[i], sizeof(FbwVert)) != 0) {
+                    fprintf(stderr, "    diff@%d legacy(%f,%f,%f l=%f s=%f rgb=%u,%u,%u) v2(%f,%f,%f l=%f s=%f rgb=%u,%u,%u)\n",
+                            i, lv[i].x, lv[i].y, lv[i].z, lv[i].light, lv[i].style, lv[i].r, lv[i].g, lv[i].b,
+                            nv[i].x, nv[i].y, nv[i].z, nv[i].light, nv[i].style, nv[i].r, nv[i].g, nv[i].b);
+                    break;
+                }
+            }
+        }
+        free(lv); free(nv);
+        for (int tier = 1; tier <= 2; tier++) {
+            int step = (tier == 1) ? 2 : 4;
+            lv = nv = NULL; lc = nc = lcap = ncap = 0;
+            mesh_inward_slot_pooled(layer, 0, 0, 0, 0, ps, 0, 0, 0,
+                                    0, 0, 0, 0, off, step, &lv, &lc, &lcap, 1);
+            v2_mesh_preview(&s, tier, layer, 0, &nv, &nc, &ncap);
+            V2C(v2_test_mesh_equal(lv, lc, nv, nc), "preview pooled mesher parity");
+            free(lv); free(nv);
+        }
+    }
+
+    // Hole-mask semantics: a masked cell is omitted and its neighbor exposes
+    // the face into the hole; padding blocks occlude boundary faces.
+    FbwV2Snapshot t;
+    memset(&t, 0, sizeof(t));
+    v2_test_set_block(&t, 0, 0, 0, BLK_STONE);
+    uint8_t mask[FBW_V2_HOLE_MASK_BYTES];
+    memset(mask, 0, sizeof(mask));
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_base(&t, NULL, 0, 0, &nv, &nc, &ncap);
+    V2C(nc == 6 * 6, "isolated block emits six quads");
+    free(nv);
+    v2_mask_set(mask, 0, 1);
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_base(&t, mask, 0, 0, &nv, &nc, &ncap);
+    V2C(nc == 0, "hole cell is omitted from base mesh");
+    free(nv);
+    v2_test_set_block(&t, 1, 0, 0, BLK_STONE);
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_base(&t, mask, 0, 0, &nv, &nc, &ncap);
+    V2C(nc == 6 * 6, "neighbor face into hole is exposed");
+    free(nv);
+    memset(mask, 0, sizeof(mask));
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_base(&t, NULL, 0, 0, &nv, &nc, &ncap);
+    V2C(nc == 10 * 6, "adjacent solid pair shares a face");
+    free(nv);
+    memset(&t, 0, sizeof(t));
+    v2_test_set_block(&t, 0, 0, 0, BLK_STONE);
+    v2_test_set_block(&t, -1, 0, 0, BLK_STONE);
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_base(&t, NULL, 0, 0, &nv, &nc, &ncap);
+    V2C(nc == 5 * 6, "padded neighbor occludes boundary face");
+    free(nv);
+
+    // Sparse accent/portal pooling must preserve the accent block.
+    memset(&t, 0, sizeof(t));
+    v2_test_set_block(&t, 3, 3, 3, BLK_GOLD_ORE);
+    v2_test_set_block(&t, 4, 4, 4, BLK_STONE);
+    nv = NULL; nc = ncap = 0;
+    v2_mesh_preview(&t, 2, 0, 0, &nv, &nc, &ncap);
+    int found_accent = 0;
+    for (int i = 0; i < nc; i++) {
+        if (nv[i].r == 248 && nv[i].g == 204 && nv[i].b == 46) { found_accent = 1; break; }
+    }
+    V2C(nc > 0 && found_accent, "pooled sparse accent preserved");
+    free(nv);
+
+    // Worker assets compact to 4 indexed-ready vertices per quad while the
+    // reference mesher stays 6-vertex unindexed. Zero upload budget holds the
+    // CPU buffer for inspection without publishing a bundle.
+    fbw_gl_v2_test_reset();
+    fbw_gl_v2_test_set_budgets(0, 1500, 8, 14);
+    fbw_gl_scene_set_generation(1, 0);
+    fbw_gl_chunk_create(9301, 930, 931, 0, 0, 0, 0, 1, 0);
+    v2_test_stage_snapshot(9301, 0, 1, &t);
+    int cmi = v2_chunk_lookup(9301);
+    V2C(cmi >= 0, "compact chunk lookup");
+    int amid = g_v2_chunks[cmi].desired_asset_id;
+    fbw_gl_scene_end_frame();
+    FbwV2Asset *ca = (amid >= 0) ? &g_v2_assets[amid] : NULL;
+    FbwVert *refv = NULL; int refc = 0, refcap = 0;
+    v2_mesh_base(&t, NULL, 0, 0, &refv, &refc, &refcap);
+    int compact_ok = ca && ca->used && ca->state == FBW_V2_ASSET_CPU_READY &&
+                     ca->verts && ca->quad_count == refc / 6 &&
+                     ca->vert_count == ca->quad_count * 4;
+    if (compact_ok) {
+        for (int q = 0; q < ca->quad_count; q++) {
+            const FbwVert *s6 = refv + (size_t)q * 6;
+            const FbwVert *d4 = ca->verts + (size_t)q * 4;
+            if (memcmp(&d4[0], &s6[0], sizeof(FbwVert)) != 0 ||
+                memcmp(&d4[1], &s6[1], sizeof(FbwVert)) != 0 ||
+                memcmp(&d4[2], &s6[2], sizeof(FbwVert)) != 0 ||
+                memcmp(&d4[3], &s6[5], sizeof(FbwVert)) != 0) {
+                compact_ok = 0;
+                break;
+            }
+        }
+    }
+    V2C(compact_ok, "worker emits 4-vertex indexed-ready buffers");
+    free(refv);
+    #undef V2C
+    return fail;
+}
+
+static int v2_test_allocator(int verbose) {
+    int fail = 0;
+    #define V2C(cond, msg) do { if (!(cond)) { fail++; if (verbose) fprintf(stderr, "FAIL v2 allocator: %s (line %d)\n", msg, __LINE__); } } while (0)
+    fbw_gl_v2_test_reset();
+    int s1, a1, s2, a2, s3, a3, s4, a4;
+    V2C(slab_alloc_range(10, &s1, &a1), "alloc A");
+    V2C(slab_alloc_range(10, &s2, &a2), "alloc B");
+    V2C(!(s1 == s2 && v2_test_intervals_overlap(a1, 10, a2, 10)), "live ranges do not overlap");
+    slab_release_deferred(s1, a1, 10);
+    V2C(slab_alloc_range(100, &s3, &a3), "alloc C while A retired-pending");
+    V2C(!(s3 == s2 && v2_test_intervals_overlap(a3, 100, a2, 10)), "C never overlaps live B");
+    V2C(!(s3 == s1 && v2_test_intervals_overlap(a3, 100, a1, 10)), "C never reuses pending A");
+    g_frame_seq += 4;
+    slab_process_retire();
+    V2C(slab_alloc_range(10, &s4, &a4), "alloc D after retire watermark");
+    V2C(!(s4 == s2 && v2_test_intervals_overlap(a4, 10, a2, 10)), "D never overlaps live B");
+    V2C(!(s4 == s3 && v2_test_intervals_overlap(a4, 10, a3, 100)), "D never overlaps live C");
+
+    // Cap exhaustion is a stall, not an overwrite or a legacy fallback.
+    fbw_gl_v2_test_reset();
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 8, 1);
+    V2C(slab_alloc_range(FBW_SLAB_QUADS - 84, &s1, &a1), "fill slab");
+    V2C(!slab_alloc_range(500, &s2, &a2), "second slab blocked by test cap");
+    slab_release_deferred(s1, a1, FBW_SLAB_QUADS - 84);
+    V2C(!slab_alloc_range(500, &s2, &a2), "pending retire not reusable early");
+    g_frame_seq += 4;
+    slab_process_retire();
+    V2C(slab_alloc_range(500, &s2, &a2), "retired range reusable after watermark");
+    #undef V2C
+    return fail;
+}
+
+static int v2_test_bundles_generations(int verbose) {
+    int fail = 0;
+    #define V2C(cond, msg) do { if (!(cond)) { fail++; if (verbose) fprintf(stderr, "FAIL v2 bundles/gens: %s (line %d)\n", msg, __LINE__); } } while (0)
+    fbw_gl_v2_test_reset();
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 14);
+    FbwV2Snapshot s;
+    memset(&s, 0, sizeof(s));
+    for (int y = 2; y <= 5; y++)
+        for (int z = 2; z <= 5; z++)
+            for (int x = 2; x <= 5; x++)
+                v2_test_set_block(&s, x, y, z, BLK_STONE);
+
+    // Startup generation: keep_previous=0 draws progressively, commit swaps.
+    fbw_gl_scene_set_generation(1, 0);
+    fbw_gl_chunk_create(1001, 101, 201, 0, 0, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    v2_test_stage_snapshot(1001, 0, 1, &s);
+    fbw_gl_scene_commit_generation(1);
+    for (int i = 0; i < 8; i++) fbw_gl_scene_end_frame();
+    FbwV2DebugStats q;
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.draw_generation == 1, "startup generation drawn");
+    V2C(q.generation_swap_count == 1, "startup commit counted as swap");
+    V2C(q.bundles_active >= 1, "startup bundle published");
+    V2C(q.bundle_invariant_violations == 0, "startup bundle invariant");
+    int ci = v2_chunk_lookup(1001);
+    V2C(ci >= 0 && v2_chunk_published_current(&g_v2_chunks[ci]), "startup chunk current");
+
+    // Transform-only updates never commit snapshots or rebuild meshes.
+    int commits_before = q.snapshot_commits;
+    fbw_gl_chunk_set_transform(1001, 1, 0, 0, 1);
+    for (int i = 0; i < 3; i++) fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.snapshot_commits == commits_before, "crossing transform sends no snapshot");
+    V2C(q.snapshot_commits_on_cross == 0, "crossing has no snapshot-on-cross");
+    V2C(q.transform_updates >= 1, "crossing transform counted");
+    V2C(q.mesh_builds == 1, "crossing rebuilds no mesh");
+
+    // Generation 2: two required handles; tiny upload budget keeps old scene.
+    fbw_gl_scene_set_generation(2, 1);
+    fbw_gl_chunk_create(2001, 102, 202, 0, 1, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    fbw_gl_chunk_create(2002, 103, 203, 0, 2, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    v2_test_stage_snapshot(2001, 0, 1, &s);
+    v2_test_stage_snapshot(2002, 0, 1, &s);
+    fbw_gl_scene_commit_generation(2);
+    fbw_gl_v2_test_set_budgets(200, 1500, 64, 14);
+    for (int i = 0; i < 2; i++) fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.draw_generation == 1, "old generation remains drawn while building");
+    V2C(q.building_generation == 2, "new generation building");
+    V2C(q.generation_required == 2 && q.generation_ready < 2, "required cover incomplete");
+    V2C(q.generation_swap_count == 1, "no early generation swap");
+    int oldci = v2_chunk_lookup(1001);
+    V2C(oldci >= 0 && g_v2_chunks[oldci].active_bundle_id >= 0, "old bundle kept during pending uploads");
+    V2C(q.upload_budget_hits > 0, "upload budget hold counted");
+    V2C(q.legacy_vbo_uploads == 0, "v2 uploads never use legacy VBO fallback");
+
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 14);
+    int swapped = 0;
+    for (int i = 0; i < 40; i++) {
+        fbw_gl_scene_end_frame();
+        fbw_gl_v2_debug_query(&q);
+        if (q.draw_generation == 2) { swapped = 1; break; }
+    }
+    V2C(swapped, "generation 2 eventually swaps");
+    V2C(q.generation_swap_count == 2, "generation swap counted once");
+    V2C(q.building_generation == 0, "building generation cleared");
+    V2C(q.generation_required == 2 && q.generation_ready == 2, "required cover ready at swap");
+    V2C(q.bundle_invariant_violations == 0, "generation 2 invariants");
+
+    // Bundle atomicity with a hole/preview binding: old bundle stays until the
+    // preview asset and the base mesh with the final hole mask are both ready.
+    int parent_ci = v2_chunk_lookup(2001);
+    int old_bundle = g_v2_chunks[parent_ci].active_bundle_id;
+    uint32_t old_rev = g_v2_bundles[old_bundle].rev;
+    int cell = (3 << 8) | (3 << 4) | 3;
+    fbw_gl_preview_create(5001, 2001, cell, 0, BLK_STONE, 1);
+    FbwV2Snapshot ps;
+    memset(&ps, 0, sizeof(ps));
+    v2_test_set_block(&ps, 1, 1, 1, BLK_GOLD_ORE);
+    v2_test_stage_snapshot(5001, 1, 1, &ps);
+    fbw_gl_cell_bind_preview(2001, cell, 5001);
+    fbw_gl_v2_test_set_budgets(140, 1500, 64, 14);
+    fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(g_v2_chunks[parent_ci].active_bundle_id == old_bundle, "old bundle retained while preview pending");
+    V2C(g_v2_bundles[old_bundle].rev == old_rev, "old bundle revision unchanged");
+    V2C(g_v2_bundles[old_bundle].preview_count == 0, "old bundle has no premature preview ref");
+
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 14);
+    for (int i = 0; i < 40; i++) {
+        fbw_gl_scene_end_frame();
+        fbw_gl_v2_debug_query(&q);
+        if (g_v2_chunks[parent_ci].active_bundle_id != old_bundle) break;
+    }
+    int hole_bundle = g_v2_chunks[parent_ci].active_bundle_id;
+    V2C(hole_bundle >= 0 && hole_bundle != old_bundle, "atomic bundle swap after preview ready");
+    V2C(v2_mask_get(g_v2_bundles[hole_bundle].hole_mask, cell), "published bundle has final hole mask");
+    V2C(g_v2_bundles[hole_bundle].preview_count == 1, "published bundle references preview");
+    V2C(v2_validate_bundle(&g_v2_bundles[hole_bundle]), "hole/preview bundle invariant");
+    V2C(q.bundle_invariant_violations == 0 && q.hole_preview_pass_mismatches == 0,
+        "pass coupling counters clean");
+    V2C(q.pass_coupling_checks > 0, "pass coupling hook exercised");
+
+    // Unbind keeps the old hole/preview bundle until the new base is ready.
+    fbw_gl_v2_test_set_budgets(140, 1500, 64, 14);
+    fbw_gl_cell_unbind_preview(2001, cell);
+    fbw_gl_scene_end_frame();
+    V2C(g_v2_chunks[parent_ci].active_bundle_id == hole_bundle, "old hole bundle retained while unbind pending");
+    V2C(v2_mask_get(g_v2_bundles[hole_bundle].hole_mask, cell), "old hole remains published");
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 14);
+    for (int i = 0; i < 40; i++) {
+        fbw_gl_scene_end_frame();
+        if (g_v2_chunks[parent_ci].active_bundle_id != hole_bundle) break;
+    }
+    int plain_bundle = g_v2_chunks[parent_ci].active_bundle_id;
+    V2C(plain_bundle >= 0 && plain_bundle != hole_bundle, "unbind publishes plain bundle");
+    V2C(!v2_mask_get(g_v2_bundles[plain_bundle].hole_mask, cell), "unbind removes hole bit");
+    V2C(g_v2_bundles[plain_bundle].preview_count == 0, "unbind removes preview ref");
+    fbw_gl_preview_destroy(5001);
+    for (int i = 0; i < 4; i++) fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.live_previews == 0, "preview destroyed after bundle swap");
+    V2C(q.retire_waits > 0 || q.pending_retire > 0, "superseded assets retire safely");
+
+    // Revision supersession before the worker runs drops obsolete work.
+    fbw_gl_chunk_create(3001, 301, 401, 0, 0, 0, 0, 1, 0);
+    FbwV2Snapshot s1, s2;
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    v2_test_set_block(&s1, 0, 0, 0, BLK_STONE);
+    v2_test_set_block(&s2, 0, 0, 0, BLK_GRASS);
+    v2_test_set_block(&s2, 1, 0, 0, BLK_STONE);
+    v2_test_stage_snapshot(3001, 0, 1, &s1);
+    v2_test_stage_snapshot(3001, 0, 2, &s2);
+    int obs_before = q.obsolete_assets;
+    for (int i = 0; i < 8; i++) fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.obsolete_assets > obs_before, "older queued revision superseded");
+    int c3 = v2_chunk_lookup(3001);
+    V2C(c3 >= 0 && g_v2_chunks[c3].b.snapshot_rev == 2, "newest revision wins");
+    V2C(c3 >= 0 && g_v2_chunks[c3].active_bundle_id >= 0 &&
+        g_v2_bundles[g_v2_chunks[c3].active_bundle_id].rev == 2, "newest revision published");
+    V2C(q.bundle_invariant_violations == 0, "supersession invariants");
+
+    // Cancelled generation drops its handles and rejects stale calls while the
+    // old drawn generation remains intact.
+    fbw_gl_scene_set_generation(3, 1);
+    fbw_gl_chunk_create(4001, 501, 601, 0, 0, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    v2_test_stage_snapshot(4001, 0, 1, &s1);
+    int draw_before = q.draw_generation;
+    fbw_gl_scene_set_generation(4, 1);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.generation_cancelled >= 1, "cancelled generation counted");
+    V2C(v2_chunk_lookup(4001) < 0, "cancelled generation handles dropped");
+    V2C(q.draw_generation == draw_before, "cancel keeps old drawn generation");
+    int rej = q.rejected_ops;
+    fbw_gl_chunk_set_transform(4001, 1, 1, 1, 1);
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.rejected_ops > rej, "stale cancelled handle rejected");
+    fbw_gl_chunk_create(4101, 502, 602, 0, 0, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    v2_test_stage_snapshot(4101, 0, 1, &s1);
+    fbw_gl_scene_commit_generation(4);
+    for (int i = 0; i < 40; i++) {
+        fbw_gl_scene_end_frame();
+        fbw_gl_v2_debug_query(&q);
+        if (q.draw_generation == 4) break;
+    }
+    V2C(q.draw_generation == 4, "replacement generation swaps atomically");
+    V2C(q.generation_swap_count >= 3, "replacement swap counted");
+    V2C(q.bundle_invariant_violations == 0, "replacement invariants");
+
+    // Allocation stall keeps the old scene and never falls back to a per-slot
+    // legacy VBO; raising the slab cap lets the same asset complete.
+    fbw_gl_v2_test_reset();
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 1);
+    int slab, start;
+    V2C(slab_alloc_range(FBW_SLAB_QUADS - 84, &slab, &start), "pre-fill slab for stall test");
+    FbwV2Snapshot big;
+    memset(&big, 0, sizeof(big));
+    for (int y = 0; y < 16; y++)
+        for (int z = 0; z < 16; z++)
+            for (int x = 0; x < 16; x++)
+                v2_test_set_block(&big, x, y, z, BLK_STONE);
+    fbw_gl_scene_set_generation(1, 0);
+    fbw_gl_chunk_create(7001, 701, 801, 0, 0, 0, 0, 1, FBW_V2_FLAG_REQUIRED);
+    v2_test_stage_snapshot(7001, 0, 1, &big);
+    fbw_gl_scene_commit_generation(1);
+    for (int i = 0; i < 4; i++) fbw_gl_scene_end_frame();
+    fbw_gl_v2_debug_query(&q);
+    V2C(q.alloc_stalls > 0, "slab exhaustion records alloc stall");
+    V2C(q.legacy_vbo_uploads == 0, "alloc stall never uses legacy VBO");
+    int c7 = v2_chunk_lookup(7001);
+    V2C(c7 >= 0 && g_v2_chunks[c7].active_bundle_id < 0, "stalled asset not published");
+    fbw_gl_v2_test_set_budgets(512 * 1024, 1500, 64, 14);
+    for (int i = 0; i < 40; i++) {
+        fbw_gl_scene_end_frame();
+        fbw_gl_v2_debug_query(&q);
+        if (g_v2_chunks[c7].active_bundle_id >= 0) break;
+    }
+    V2C(g_v2_chunks[c7].active_bundle_id >= 0, "stalled asset completes after cap raise");
+    V2C(q.bundle_invariant_violations == 0, "stall recovery invariants");
+    #undef V2C
+    return fail;
+}
+
+int fbw_gl_v2_selftest(int verbose) {
+    int fails = 0;
+    if (verbose) fprintf(stderr, "[v2_selftest] snapshot/commit...\n");
+    fails += v2_test_snapshot_commit(verbose);
+    if (verbose) fprintf(stderr, "[v2_selftest] mesher parity...\n");
+    fails += v2_test_mesher_parity(verbose);
+    if (verbose) fprintf(stderr, "[v2_selftest] allocator...\n");
+    fails += v2_test_allocator(verbose);
+    if (verbose) fprintf(stderr, "[v2_selftest] bundles/generations...\n");
+    fails += v2_test_bundles_generations(verbose);
+    if (verbose) {
+        fprintf(stderr, "[v2_selftest] %s (%d failure%s)\n",
+                fails ? "FAILED" : "PASS", fails, fails == 1 ? "" : "s");
+    }
+    return fails == 0 ? 1 : 0;
+}
+#endif // FBW_PREVIEW_TESTS

@@ -42,7 +42,9 @@ if [ "$need_build" = 1 ]; then
         cat "$BUILD/goose.log" >&2
         exit 1
     fi
-    ( cd "$BUILD" && "$CC" -I. -I"$ROOT" -I"$ROOT/src" -I"$SYSROOT_INC" \
+    # FBW_PREVIEW_TESTS enables preview-only synthetic C hooks in fbw_gl.c
+    # (never compiled into the app build; no Goose FFI/gameplay effect).
+    ( cd "$BUILD" && "$CC" -DFBW_PREVIEW_TESTS -I. -I"$ROOT" -I"$ROOT/src" -I"$SYSROOT_INC" \
         -Os -ffunction-sections -Wno-unused-function -Wno-unused-variable \
         -Wno-deprecated-declarations \
         preview.c "$ROOT/fbw_gl.c" "$TOOLS/headless.c" \

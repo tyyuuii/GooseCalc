@@ -43,7 +43,11 @@ void fbw_gl_render_3d(void);
 
 // Debug/observability API for preview tooling and on-device diagnostics.
 // Pure C (not part of the Goose FFI); gameplay never reads these values.
-#define FBW_GL_DEBUG_ABI 1
+// ABI 2 (R0): adds v2 bundle/generation/handle/crossing/upload assertion
+// counters below. v2-only fields stay zero/stubs until R1/R2 wire the v2 core;
+// legacy path counters (slot_scans, legacy_vbo_uploads, alloc_stalls) report
+// the current implementation so R0 scripts can observe baseline behavior.
+#define FBW_GL_DEBUG_ABI 2
 #define FBW_GL_PASS_COUNT 10
 // Pass indices: 0 sky, 1 macro3_far, 2 macro3_near, 3 macro2_far,
 // 4 macro2_near, 5 l1_far, 6 l1_near, 7 l0_far, 8 l0_near, 9 dynamic
@@ -111,10 +115,171 @@ typedef struct {
     int gl_state_blend;
     int gl_state_attrib2;
     int gl_state_handshake_ok;
+    // R0 assertion / invariant counters (lifetime totals, reset by
+    // fbw_gl_debug_reset). Names match the ES3 migration spec §16.8.
+    // Registry/bundle/generation/worker/crossing counters are v2-only stubs
+    // (0) until R1/R2; legacy_vbo_uploads, alloc_stalls and slot_scans are
+    // instrumented on the current legacy path without changing behavior.
+    int live_handles;
+    int staged_snapshots;
+    int committed_snapshots;
+    int rejected_pushes;
+    int rejected_commits;
+    int rejected_binds;
+    int rejected_destroys;
+    int obsolete_assets;
+    int worker_queued;
+    int worker_running;
+    int worker_dropped;
+    int asset_bytes;
+    int alloc_stalls;
+    int bundles_desired;
+    int bundles_waiting;
+    int bundles_published;
+    int bundles_swapped;
+    int draw_generation;
+    int building_generation;
+    int generation_required;
+    int generation_ready;
+    int generation_swap_count;
+    int generation_cancelled;
+    int retire_waits;
+    int bundle_invariant_violations;
+    int hole_preview_pass_mismatches;
+    int hole_without_preview_draws;
+    int preview_without_hole_draws;
+    int slot_scans;
+    int legacy_vbo_uploads;
+    int snapshot_commits_on_cross;
+    int mesh_builds_on_cross;
+    int transform_updates;
 } FbwGlDebugStats;
 
 void fbw_gl_debug_query(FbwGlDebugStats *out);
 void fbw_gl_debug_reset(void);
+
+#ifdef FBW_PREVIEW_TESTS
+// Preview-only synthetic C test harness entry point (compiled only into the
+// headless preview via -DFBW_PREVIEW_TESTS; never part of the Goose FFI or
+// app build). Returns 0 on success, number of failed checks otherwise.
+// R0 validates stats/ABI/reset and invariant-counter plumbing here; R1 extends
+// this with mesher-parity, allocator/retire, bundle-atomicity and generation-
+// swap probes (see ES3 spec §9.1, §16.9 R0).
+int fbw_gl_preview_selftest(void);
+#endif
+
+// ---------------------------------------------------------------------------
+// v2 single-owner scene path (integer-only contract; parallel C-side path)
+// Kept separate from the legacy rendering path until the Goose switch (R2).
+// ---------------------------------------------------------------------------
+#define FBW_GL_V2_SNAPSHOT_DIM 18
+#define FBW_GL_V2_SNAPSHOT_BYTES 5832
+#define FBW_GL_V2_SNAPSHOT_WORDS 1458
+
+// Scene-generation transition barrier.
+void fbw_gl_scene_set_generation(int generation, int keep_previous);
+void fbw_gl_scene_commit_generation(int generation);
+
+// Frame/global view state.
+void fbw_gl_scene_begin_frame(int w, int h, int depth, int biome,
+                              int flash_rgb, int flash_ms);
+void fbw_gl_scene_set_camera(int px_mm, int py_mm, int pz_mm,
+                             int yaw_mrad, int pitch_mrad, int roll_mrad, int anim_ms);
+void fbw_gl_scene_set_options(int disable_lod, int lod_dist_level,
+                              int view_radius, int chunk_grid, int dark_caves);
+
+// Canonical chunk handles. band = 0..5 (16^band scale). flags bit0 = REQUIRED_COVER.
+void fbw_gl_chunk_create(int handle, int key_lo, int key_hi, int band,
+                         int bx, int by, int bz, int biome, int flags);
+void fbw_gl_chunk_push_snapshot_quad(int handle, int qidx, int packed4);
+void fbw_gl_chunk_push_snapshot_words4(int handle, int qidx0,
+                                       int w0, int w1, int w2, int w3);
+void fbw_gl_chunk_commit_snapshot(int handle, int content_rev);
+void fbw_gl_chunk_set_transform(int handle, int bx, int by, int bz, int biome);
+void fbw_gl_chunk_destroy(int handle);
+
+// Immutable inward preview variants. tier: 0 full 16^3, 1 8^3, 2 4^3.
+void fbw_gl_preview_create(int preview_handle, int parent_handle, int cell_idx,
+                           int tier, int block_id, int biome);
+void fbw_gl_preview_push_snapshot_quad(int preview_handle, int qidx, int packed4);
+void fbw_gl_preview_push_snapshot_words4(int preview_handle, int qidx0,
+                                         int w0, int w1, int w2, int w3);
+void fbw_gl_preview_commit(int preview_handle, int content_rev);
+void fbw_gl_preview_destroy(int preview_handle);
+
+// Desired cell binding; C derives the base chunk hole mask from current bindings.
+void fbw_gl_cell_bind_preview(int parent_handle, int cell_idx, int preview_handle);
+void fbw_gl_cell_unbind_preview(int parent_handle, int cell_idx);
+
+// End-of-frame publish point: worker meshing, budgeted uploads, atomic bundle
+// publication, generation barrier and deferred retirement.
+void fbw_gl_scene_end_frame(void);
+
+// Pure-C debug/observability for the v2 core (never read by gameplay).
+typedef struct {
+    int abi;
+    int live_chunks;
+    int live_previews;
+    int staged_snapshots;
+    int committed_snapshots;
+    int snapshot_commits;
+    int snapshot_commits_on_cross;
+    int transform_updates;
+    int rejected_creates;
+    int rejected_pushes;
+    int rejected_commits;
+    int rejected_binds;
+    int rejected_destroys;
+    int rejected_ops;
+    int duplicate_keys;
+    int obsolete_assets;
+    int worker_queued;
+    int worker_running;
+    int worker_dropped;
+    int worker_completed;
+    int worker_pending;
+    int mesh_builds;
+    int mesh_quads;
+    int asset_cpu_bytes;
+    int asset_gpu_bytes;
+    int upload_bytes;
+    int upload_calls;
+    int upload_budget_hits;
+    int alloc_stalls;
+    int legacy_vbo_uploads;
+    int slot_scans;
+    int bundles_desired;
+    int bundles_waiting;
+    int bundles_active;
+    int bundles_published;
+    int bundles_swapped;
+    int bundle_invariant_violations;
+    int hole_preview_pass_mismatches;
+    int hole_without_preview_draws;
+    int preview_without_hole_draws;
+    int pass_coupling_checks;
+    int retire_waits;
+    int pending_retire;
+    int draw_generation;
+    int building_generation;
+    int generation_required;
+    int generation_ready;
+    int generation_swap_count;
+    int generation_cancelled;
+    int slab_bytes_used;
+    int slab_bytes_total;
+    int slabs;
+} FbwV2DebugStats;
+
+void fbw_gl_v2_debug_query(FbwV2DebugStats *out);
+
+#ifdef FBW_PREVIEW_TESTS
+// Preview/test-only synthetic harness hooks (not part of Goose FFI/gameplay).
+void fbw_gl_v2_test_reset(void);
+void fbw_gl_v2_test_set_budgets(int upload_bytes, int upload_us,
+                                int mesh_jobs, int max_slabs);
+int fbw_gl_v2_selftest(int verbose);
+#endif
 
 #ifdef __cplusplus
 }

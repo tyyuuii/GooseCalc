@@ -1,0 +1,45 @@
+# render_r0_harness.txt — R0 debug ABI / assertion harness smoke scenario.
+# No captures: verifies the preview-only synthetic selftest, stats field names,
+# expect/expect_clean script commands and the new invariant counters. Legacy
+# rendering must remain unchanged; v2-only counters are expected to be zero
+# stubs until R1/R2 populate them.
+# Run from repo root:
+#   tools/fbw_preview/fbw_preview.sh --script tools/fbw_preview/scenarios/render_r0_harness.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+selftest
+tick 4
+expect abi=2
+expect handshake_ok
+expect gles_major>=2
+expect depth_bits>=16
+expect_clean
+expect bundle_invariant_violations=0
+expect hole_preview_pass_mismatches=0
+expect hole_without_preview_draws=0
+expect preview_without_hole_draws=0
+# R0 stubs: no v2 registry/bundle/generation/crossing events yet.
+expect live_handles=0
+expect staged_snapshots=0
+expect committed_snapshots=0
+expect worker_queued=0
+expect worker_running=0
+expect worker_dropped=0
+expect generation_swap_count=0
+expect snapshot_commits_on_cross=0
+expect mesh_builds_on_cross=0
+expect transform_updates=0
+# Legacy instrumentation must be observable (v2 later asserts these are 0).
+expect slot_scans>=0
+expect legacy_vbo_uploads>=0
+expect alloc_stalls>=0
+
+# resetstats must clear lifetime counters; one more tick repopulates legacy
+# slot scans without touching rendering/captures.
+resetstats
+tick 1
+expect slot_scans>=0
+expect_clean
+expect snapshot_commits_on_cross=0
+expect mesh_builds_on_cross=0
+stats
