@@ -1,10 +1,14 @@
 # Fractal Block World — OpenGL ES 3.x Migration and Chunk/LOD Correctness Specification
 
-Status: **research complete; implementation-ready plan** (documentation only at this stage).
+Status: **research complete; refreshed audit and implementation-ready plan** (documentation only at
+this stage).
 Date: 2026-12-19.
 Reference device: HUAWEI STK-L21, HiSilicon Kirin 710, ARM Mali-G51, Android 10 (API 29).
-Applies to commit `b339749` ("Add FBW renderer rewrite plan, world map, and floor 7 fixes") and the
-current `main` branch.
+Applies to commit `93ac67e` on the current `main` branch; baseline implementation was committed at
+`b339749` ("Add FBW renderer rewrite plan, world map, and floor 7 fixes").
+The refreshed code-level audit of the current chunk/LOD implementation and the concrete refactor
+blueprint are in §15–§16. Sections §1–§14 remain the target contract; §15–§16 tie each rule to the
+functions in the current tree and state the ordered implementation/gate sequence.
 
 ## 0. Relationship to earlier plans and non-negotiable constraints
 
@@ -236,6 +240,16 @@ From `fbw_gl.c`, `fbw_gl.h`, `src/fbw_core.goose`, `src/fbw_mobile.goose`:
 - `fbw_gl_push_*quad` receives four packed block bytes per u32; a 16x16x16 lookup volume is 1024
   calls per chunk, and a padded 18x18x18 snapshot is 1,458 calls. Push calls currently mutate
   renderer slot data directly and mark VBO dirty; there is no immutable snapshot/commit step.
+
+**Depth precision is not the primary cause of the current visual bugs.** A 2026-12-19 comparison of
+all matched preview captures at 16-bit emulation vs native 24-bit (236 PNG pairs, both resolutions,
+space/LOD/cycles/crossings/depth modes, HUD included) measured pixels differing by more than 8/255:
+mean 0.00293%, median 0.00087%, maximum 0.0432% (0.0318% on the tutorial-close capture, 0.0432% on a
+LOD turn capture). The major failures (large-block jump/snap/vanish, seam/flash, partial scene,
+budget pops) reproduce in both depth modes and cannot be explained by depth quantization. They come
+from mutable slot identity, duplicate ownership, cross-slot meshing and non-atomic transitions,
+described in §6 and tied to current functions in §15. Depth/state isolation remains required work
+(§7, §16.7) but is secondary for these symptoms.
 
 ---
 
@@ -642,7 +656,8 @@ needed). Existing `fbw_gl_set_viewport/set_camera/...` wrappers may remain tempo
 mode and call the v2 scene setup internally.
 
 ```
-// Scene-generation transition barrier (see §7.4). Ordinary crossings stay in one generation.
+// Scene-generation transition barrier (see §7.4). Pure frame-chain-preserving crossings stay
+// in one generation; crossings that replace canonical frame/content identity use the barrier.
 void fbw_gl_scene_set_generation(int generation, int keep_previous);
 void fbw_gl_scene_commit_generation(int generation);
 // chunk_create flags bit 0 = REQUIRED_COVER: must be GPU-published before commit_generation swaps.
@@ -742,7 +757,12 @@ exactly the hole mask matching the preview refs in the same bundle; (2) every pr
 published bundle is `GPU_READY` and belongs to a bound cell of that parent; (3) a cell has zero
 coarse faces only when its preview ref is present in the same published bundle; (4) no published
 bundle references a retired slab slice; (5) no transform update ever bumps snapshot/mesh revision;
-(6) active bundles are never partially updated in place.
+(6) active bundles are never partially updated in place; (7) **pass coupling:** for every published
+bundle and every depth pass, a base mesh face hole for cell `C` and the bound preview ref for `C`
+have identical pass/culling membership — either both are eligible in that pass or the cell is
+submitted in neither. A preview is never culled independently from the base mesh whose hole it
+covers (a preview inside a parent cell uses that cell's combined AABB/pass range; the pass filter
+is evaluated at cell/bundle granularity, not separately per mesh).
 
 ---
 
@@ -763,7 +783,7 @@ its test gate passes.
 | G7 | HUD corruption/missing glyphs after ES3 renderer | ES3 introduces VAO state; renderer uses default VAO/attributes and leaves buffers/program/blend/depth assumptions; rawdraw's 2D batch expects default VAO + client pointers and certain state. | Renderer owns its own VAOs; save/restore the exact 2D entry state and VAO 0; expand state handshake and HUD screenshot probe (§3.3, §7.2). |
 | G8 | Black screen/crash on another ES3 driver or an ES2-only phone | Rawdraw asks ES3 config only by compile-time API macro, creates client-version-2 context; renderer compiles `#version 100`; hard link to `libGLESv3` on fallback; no runtime proc check. | Runtime context/config retry chain, verify reported version and proc table, explicit GLSL ES 3.00/1.00 dual compile path, `libGLESv2` baseline + resolved ES3 entry points, live fallback and preview `--gles 2`. |
 | G9 | Duplicate memory and slow sync at large depth/space | Goose and C both store 342 neighbor chunks, 256+64 inward chunks and parent caches; per-frame sync copies/unpacks blocks on broad dirty conditions; fixed slot arrays bound residency. | Goose keeps simulation/caches only as generators; one C-owned padded snapshot per live handle until mesh build done; handles scale with active residency, no dense neighbor/inward slot mirror. |
-| G10 | Blank/partial frame on shrink/grow/depth transition | Goose resets current chunk/cache and renderer sync clears/slot-replaces everything; old world geometry is removed before the new generation's chunks are built/uploaded. | Explicit scene-generation transition barrier: old published scene stays drawn until all required new-generation bundles are ready, then swap entire generation atomically (§7.4). Ordinary crossings do not use this barrier. |
+| G10 | Blank/partial frame on shrink/grow/depth transition | Goose resets current chunk/cache and renderer sync clears/slot-replaces everything; old world geometry is removed before the new generation's chunks are built/uploaded. | Explicit scene-generation transition barrier: old published scene stays drawn until all required new-generation bundles are ready, then swap entire generation atomically (§7.4). Pure same-frame-chain crossings use transforms; crossings that change the canonical frame chain/seed/biome use the same barrier. |
 
 ### 6.1 Edit and crossing rules (normative)
 
@@ -778,11 +798,19 @@ its test gate passes.
   changes a subdivisible block/cell that has a bound preview or changes whether a cell is eligible,
   Goose updates that cell's desired binding/snapshot through the normal preview policy as well.
 - **Chunk crossing (same depth):** compute the new canonical handles needed in the configured view
-  radius from frame math (existing `step_air_single_axis`/frame stack logic unchanged). For keys
-  already live, call only `chunk_set_transform` with their new integer band-frame offsets; never
-  resend snapshot or rebuild mesh. Create handles only for new keys and commit their snapshots;
-  destroy handles that leave the radius (or hand them to an optional LRU cache; at minimum destroy
-  and retire after swap). The active chunk is just a handle; no special slot-0 invalidation path.
+  radius from frame math (existing `step_air_single_axis`/frame stack logic unchanged). When the
+  canonical frame chain/seed/biome is unchanged and only integer band-frame offsets move, call only
+  `chunk_set_transform` for surviving keys; never resend a snapshot or rebuild a mesh. Create
+  handles only for new keys and commit their snapshots; destroy handles that leave the radius (or
+  hand them to an optional LRU cache). Before committing a crossing, keys that will enter the near
+  view ring must already have live handles or be submitted as part of the transition (the previous
+  ring-1 set is normally already live); far-ring handles may stream in progressively outside the
+  old view/fog range. If the crossing changes the canonical frame chain (for example the new
+  depth-`d` frame has a different seed/biome or generates a different world identity, as
+  `step_air_single_axis` can do when crossing through an ancestor air cell), the affected content
+  is **new canonical content**, not a survivor transform: use the §7.4 scene-generation barrier so
+  the complete new scene swaps over the old complete scene. The previous active chunk is simply a
+  handle; no special slot-0 invalidation path.
 - **Depth shrink/grow or full tutorial transition:** use §7.4 scene generation swap. Do not call
   per-handle destroy on the old generation before requesting the swap; C retires the previous
   generation only after publishing the new one. Goose must create/commit a snapshot for every handle
@@ -960,9 +988,12 @@ void fbw_gl_scene_commit_generation(int generation);
   drawn generation or swaps to another complete generation. Never leak/retire still-drawn old
   bundles before the moment of swap. Stale handles from cancelled generations are rejected by
   generation/epoch validation.
-- Ordinary same-depth crossings stay within one generation and do not wait for a global barrier;
-  newly created boundary chunks can appear progressively as they complete (they are outside the
-  previous view/fog range), while surviving chunks transform with zero remesh.
+- Ordinary same-depth crossings that preserve the canonical frame chain stay within one generation
+  and do not wait for a global barrier; newly created far-boundary chunks can appear progressively
+  as they complete (they are outside the previous view/fog range), while surviving chunks transform
+  with zero remesh. A crossing that changes the canonical frame identity/content enough that the
+  near scene is replaced (seed/biome/frame-chain change) is a scene-generation transition and uses
+  the same required-cover commit barrier as shrink/grow.
 - Debug stats expose `draw_generation`, `building_generation`, required/ready counts, and
   `generation_swap_count`; preview scripts assert swap occurred in one frame with no blank capture.
 - Remove legacy whole-scene reset paths from `fbw_gl_mark_chunks_dirty`/inward cache invalidation
@@ -1480,5 +1511,448 @@ drift.
   118/118 capture parity, preview corpus at 1280x720/640x360 with 24-bit and emulated 16-bit
   depth; APK `v0.5.0-beta` signed/verified; previous release artifacts/hashes superseded and not
   to be modified by this plan.
+
+---
+
+## 15. Re-audit of the current chunk/LOD implementation (commit `93ac67e`)
+
+Status: **audit complete; normative diagnosis and implementation ordering.** This section refines
+§1.2, §2.5, §5–§9 and §11 without changing the ES3 platform decisions, save/worldgen/FFI rules or
+v2 ownership direction. It is based on reading the active path `fbw_mobile_tick_and_draw` →
+`sync_chunks_to_gl` → `sync_inward_to_gl` → `fbw_gl_render_3d`, the Goose chunk/inward cache
+functions, the preview corpus, and the matched 16-bit/24-bit captures.
+
+### 15.1 Findings in order of importance
+
+1. **The bugs are scene-state ownership/atomicity bugs, not shaders and not primarily depth.**
+   Matched 16-bit-emulated vs 24-bit captures (236 pairs) differ by >8/255 on mean 0.00293% of
+   pixels (median 0.00087%, max 0.0432%). The large failures in the corpus (jump/snap, biomes or
+   chunks swapping in pieces, seam/hole flashes, LOD pops, frame spikes) occur in both depth modes.
+   Depth precision work is still required, but tuning passes or shaders cannot fix these symptoms.
+2. **Each chunk/preview has two mutable owners and several derived mirrors.** Goose owns
+   authoritative blocks plus outward/inward caches and residency; C owns duplicate block arrays,
+   grids, readiness flags, tiers, draw-origin mirrors, meshes and VBOs. There is no transaction or
+   canonical identity connecting the copies; success depends on the exact order of many FFI calls
+   and dirty flags.
+3. **Slot numbers are used as chunk/preview identity.** Neighbor slots `0..341` and inward slots
+   `0..255`/`0..63` are overwritten and reused in place. Content, coordinates, block ID, seed,
+   biome, tier, mesh and draw origin are separately updated fields. A missed or deferred field
+   update draws the wrong tuple; no assertion can detect stale content because no handle/revision
+   identity exists.
+4. **Replacement is not atomic across base shell, preview and budget boundaries.** `g_inward_grid`
+   and `g_l1_inward_grid` remove coarse shell faces for cells considered ready, while preview
+   meshes are rebuilt under a separate budget and visibility flag. The completeness of a cell is
+   split across independent mutable state and two rebuild passes; a budget deferral, tier
+   recompute, meta move or slot reuse can expose a coarse face, a hole or both in different frames.
+   There is no pass-coupling rule either: base face holes and preview draw eligibility are
+   evaluated by independent culling/pass checks.
+5. **Meshing is not a pure function of one chunk.** Current meshers call `chunk_at`,
+   `neighbor_at_offset`, `inward_occ` and read neighbor/inward grids while deciding face
+   visibility, AO and shell skips. The same chunk produces different geometry depending on which
+   other slots are loaded, their current coordinates and readiness. Coordinate-only neighbor moves
+   (which explicitly skip remeshing) can therefore leave stale border occlusion/seams.
+6. **Incremental fixes add flags/checks but leave the failure structure intact.** Ready flags,
+   hysteresis and per-frame budgets reduced churn but cannot make overwrite/visibility/upload
+   sequences atomic; each new case requires another mirror and order rule. The clean fix is to
+   remove slot-shaped ownership and replace it with handles, immutable snapshots/assets and
+   published bundles rather than adding more state to the current arrays.
+
+### 15.2 Current execution path and state (audit map)
+
+| Stage | Current functions | Mutable state touched | Why it matters |
+| --- | --- | --- | --- |
+| World generation / load / shift | `load_current_chunk_impl` (`src/fbw_core.goose:3465`), `load_current_chunk_shifted`, `resolve_neighbor_chunk` (`:3337`), `resolve_subchunk_slot` (`:3274`) | `st.blocks`, `st.parent_blocks[5]`, `st.neighbor_*[342]`, shared `st.inward_blocks[256]`, `chunk_rev`, validity/dirty arrays, `inward_used/seeds/blks` | Preserves live neighbor slots by subtracting shift deltas and invalidates the shared 256-slot inward cache. `step_air_single_axis` can change the frame chain/biome when crossing; `resolve_subchunk_slot` is a shared L0/L1 cache with collision replacement, not a canonical preview identity. |
+| Chunk/neighbor sync | `sync_chunks_to_gl` (`src/fbw_mobile.goose:1355`), `sync_neighbor_slot` (`:1427`), `fbw_gl_push_chunk_quad`, `fbw_gl_set_parent_meta`, `fbw_gl_set_neighbor_meta`, `fbw_gl_push_neighbor_quad`, `fbw_gl_mark_chunks_dirty` (`fbw_gl.c:3102–3245`) | Goose `sync_*` mirrors; C `g_chunks[6]`, `g_parent_*`, `g_neighbors[342]`, `g_neighbor_map`, per-slot VBO/mesh/dirty arrays, global dirty flags | Full sync re-pushes active + 5 parents + valid neighbor content and calls `mark_chunks_dirty`. Ordinary crossing updates neighbor coordinates in place; `sync_neighbor_slot` then takes the meta-only path when content generation matches, so C keeps old neighbor geometry while neighbor lookup mapping changes. Layer-0 pushes mark shell/inward and local inward slots dirty; Layer-1 pushes mark every L1 inward slot dirty. |
+| Inward/LOD sync | `sync_inward_to_gl` (`src/fbw_mobile.goose:1559`), `fbw_gl_set_lod_config`, `fbw_gl_set_inward_meta`/`set_l1_inward_meta`, `fbw_gl_push_inward_quad`/`push_l1_inward_quad` (`fbw_gl.c:3249–3335`) | Goose `inw_*`, `l1_inw_*`, `inw_valid`, `inw_last_seen`, `l0_slot_grid`, `l1_slot_grid`; C `g_inward[256]`/`g_l1_inward[64]`, metas, tiers, ready/grid flags, draw-coordinate mirrors | Candidate selection is distance-based but slots are reused in place; pushes open-code 1,024 quads per assignment and mutate C staging content before meta update. `inw_force` on streamed neighbor refresh triggers full validation/selection; global `chunk_rev` change revalidates every pinned slot and clears the Goose cache. C visibility depends on mirrored grid/ready state. |
+| C frame rebuild/render | `fbw_gl_render_3d` (`fbw_gl.c:3484`), `refresh_inward_grid` (`:2196`), `rebuild_dirty_inward_slots` (`:2362`), `rebuild_band1_shell` (`:2253`), `rebuild_dirty_neighbors` (`:2316`) | All C grids/ready flags/counts/tiers/origins, slab arena and per-slot VBOs, global dirty flags | Tiers and skips are computed from live camera/C state; base shell is remeshed using current skip grids; inward slots are rebuilt nearest-first under fixed slot counts (16/6); neighbors rebuild ring-1 immediately and others under a 24-slot budget; meshing and uploads run synchronously on the main thread. |
+| C meshing/upload | `mesh_layer_to` (`:2060`), `mesh_neighbor_to` (`:1827`), `mesh_inward_slot` (`:1694`), `mesh_inward_slot_pooled` (`:1608`), `inward_occ` (`:1511`), `chunk_at`/`neighbor_at_offset` (`:1434–1489`), `upload_indexed_mesh` (`:733`), per-slot `glBufferData` fallback | Output buffers + live slots/grids during mesh; slab allocator/retire queue; legacy per-slot VBO contents | Mesh output depends on other live slots/grids. Indexed slab path retires the old mesh after the new one uploads (good), but arena failure/forced fallback calls `glBufferData` on the same per-slot VBO that a previous published frame may still be reading. Watermark retirement is CPU-frame-based, not GPU-fence-based in all cases. |
+
+### 15.3 Root causes tied to the current code
+
+**R1 – Slot reuse is identity confusion.** `sync_neighbor_slot` explicitly implements a state
+machine by slot number: invalidate meta, then set meta, then push 1,024 quads; `sync_inward_to_gl`
+assigns a slot by `l0_slot_grid` or first-free slot and overwrites its content/meta in place.
+`fbw_gl_set_neighbor_meta` and `fbw_gl_set_inward_meta` implement special cases for
+coordinate-only changes, validity transitions and content replacement. There is no canonical key
+or content revision in C, so C cannot reject a stale push, detect that a reused slot's old snapshot
+was displayed, or tell whether two coordinates refer to the same deterministic content. A wrong
+ordering or budget deferral produces an observable content/geometry mismatch rather than a detected
+error.
+
+**R2 – Split ownership and mirror drift.** Goose's `l0_slot_grid`, `l1_slot_grid`, `inw_*`,
+`sync_*` and C's `g_inward_grid`/`g_l1_inward_grid`, `g_inw_ready`, `g_inw_grid_on`,
+`g_inw_draw_*` all encode overlapping parts of the same truth. C grid membership is recomputed from
+its own ready/mesh flags; Goose slot grids drive backend selection. Push calls mutate content and
+set ready false; meta/set calls change validity/tier/coords and set global dirty flags; the next
+render rebuilds some subset and regenerates the grid. Every observer sees a different instant of
+this sequence. This is the structural source of holes, stale previews and replacing coarse detail
+appearing/disappearing between frames, and it makes scripts/captures timing-sensitive.
+
+**R3 – Replacement is non-atomic and budget-split.** Goose budgets assignments in quad pushes
+(10/4 normal, 14/6 forced), while C budgets mesh rebuilds separately (16 L0/6 L1 slots) and
+neighbors separately (24, with ring-1 immediate). These are different queues and counts. A slot can
+be re-keyed/cleared in Goose and its replacement pushed, while its new mesh waits for C budget; the
+base shell's skip grid is recomputed in `refresh_inward_grid`/`rebuild_band1_shell` from whatever
+`ready`/count state C has that frame. Nothing ties the coarse-face removal to the same immutable
+publish as the replacement preview. The visible result is a momentary coarse face/hole/old-tier
+swap depending on which budget finishes first, not one atomic detail change.
+
+**R4 – Cross-slot meshing makes geometry depend on residency.** `mesh_layer_to` skips cells using
+`g_inward_grid`/`g_l1_inward_grid`; `mesh_layer_occ` consults `is_l1_covered_by_neighbor` and
+`chunk_occ`; `mesh_neighbor_to` uses `neighbor_at_offset`/`chunk_at`; inward meshing uses
+`inward_occ` (including skip grids) for face/AO queries. Therefore a face or AO value in chunk A
+depends on live slots B/C, their coordinates and ready state at the instant A was meshed. When
+neighbor slots change coordinates via the meta-only path, those lookups change but the affected
+neighbor meshes are not all marked dirty, so old seam faces and AO remain. Conversely, unrelated
+residency changes can alter a future remesh of A. Padding cannot be bolted onto this interface; the
+mesher must receive one immutable padded snapshot and no access to current slots.
+
+**R5 – Global invalidation and fan-out create spikes and partial states.** `fbw_gl_push_chunk_quad`
+marks `g_shell_dirty`/`g_inward_dirty` for every changed layer-0/1 block; layer-1 changes mark every
+L1 inward slot dirty; layer-0 changes mark a 3×3×3 neighborhood of inward slots via
+`mark_l0_inward_around_block` and set `g_active_chunk_dirty`; parent-0 meta changes mark all L1
+inward slots dirty. `fbw_gl_mark_chunks_dirty` marks all valid block-bearing neighbor VBOs dirty.
+`sync_chunks_to_gl` on `sync_force`/depth full-runs all 342 neighbor slots and all five parent
+quad streams. `sync_inward_to_gl` revalidates all pinned slots whenever global `chunk_rev` changes
+(any edit/load) and gets forced by streamed neighbor refresh. This creates large synchronous
+rebuilds and, because those rebuilds are budgeted across frames, longer-lived partial visual
+states, which is why crossings/edits/LOD toggles show hitches or multi-frame pop.
+
+**R6 – Legacy per-slot VBO fallback can overwrite live geometry.** The slab path is close to the
+target rule: `upload_indexed_mesh` allocates new slab slices, uploads them and only then retires
+`dst`'s old sections. But when slab allocation fails (or `FBW_FORCE_LEGACY_MESH` is set), every
+rebuild path falls back to `fbw_upload_data` on a persistent per-slot `g_nb_vbos`/`g_inw_vbos`/
+`g_l1_inw_vbos` buffer. `glBufferData` reallocates/overwrites that buffer while the previous
+frame's draw may still be queued on the GPU; the frame watermark does not prove GPU completion.
+This is a rare torn/stale geometry source under memory pressure or fallback and also means parity
+captures can exercise two different GPU ownership paths. The fallback must be deleted from the
+production/active path; allocation pressure waits or retires, never overwrites a published slice.
+
+**R7 – Depth transitions are still non-atomic resets.** `load_current_chunk_impl` clears the shared
+inward cache, bumps `chunk_rev`, resets neighbors and repopulates entities. A depth change sets
+`sync_force`; `sync_chunks_to_gl` then marks all chunks/neighbors dirty and re-pushes active,
+parents and neighbors. The old scene is replaced through several in-place dirty-rebuild frames
+rather than swapping a complete generation. This produces the shrink/grow/tutorial blank/partial
+transitions (G10) independent of depth precision. The depth quantization tests show only tiny pixel
+differences; the large visible change comes from replacing scene content in pieces.
+
+**R8 – Crossing can change canonical content or just coordinates; the current code treats both
+mainly through slot mutation.** `step_air_single_axis`/`load_current_chunk_shifted` can change the
+active frame chain/seed/biome (the crossing corpus logs show the preview's `biome` changing from
+tutorial to space at the same depth after one step), or preserve content while shifting relative
+coordinates. The current sync only compares `chunk_rev`/neighbor generation and uses slot
+subtraction, so it cannot express “these are survivors with new transforms” versus “this is new
+canonical content needing a complete transition.” The v2 key/frame rules must distinguish them:
+pure coordinate recentering = transform-only for survivor handles; changed frame/seed/biome or
+content = new canonical handles and a generation swap when near-view content changes.
+
+### 15.4 Current vs target state model (normative)
+
+| Concern | Current model (to remove) | Target model | Invariant |
+| --- | --- | --- | --- |
+| Identity | Slot index, coordinate grid mirror, `chunk_rev` global, `neighbor_gen` counter | Goose-allocated canonical key (frame chain/depth/biome/seed/cell/block/tier as applicable) + live handle; content revision per handle/preview | A handle names one canonical payload for its lifetime; handles are never reused; C treats keys opaque and validates handle/revision. |
+| Chunk/preview content | Two copies (`st.*` plus C `g_chunks`/`g_neighbors`/`g_inward`), overwritten via per-quad FFI | Goose is the only generator; each live handle receives an immutable 18³ snapshot on commit; C owns its snapshot copy until mesh build/retirement; no world/slot reads by C | Mesh is a pure function of snapshot+mesher params; per-quad pushes never mutate a published snapshot/bundle. |
+| Position | Mutable meta coordinates shared with content/mesh; coordinate shifts handled by special cases | Transform descriptor `(band, bx, by, bz, biome)` updated independently; C computes band origins in double and matrices in float | Transform update never dirties snapshot/mesh; crossing survivors change only transform descriptors. |
+| Coarse shell vs preview visibility | Separate skip grids/ready flags; base shell and preview mesh rebuilt by separate dirty/budget passes | Desired binding table (cell→preview handle) plus immutable published bundle containing base mesh with final hole mask, bound preview refs and pass membership; base+preview visibility is one pointer swap | No cell is drawn as both coarse and preview, and never as neither when bound; pass eligibility of hole and preview is identical. |
+| Replacement | Invalidate/overwrite slot in place then rebuild later under budget | New handle/revision/asset staged while old bundle remains active; publish new bundle only after all referenced assets are `GPU_READY`; retire old after fence/watermark | Any deferral, failure, or obsolete request leaves last published bundle intact; no partial in-place updates. |
+| Transition | Global full dirty/sync over frames; old scene cleared before new complete | Generation state machine with required-cover barrier; new generation builds while old published generation stays drawn; swap all-or-nothing | Frame shows either complete old generation or complete new generation (absolute startup exception per §7.4). |
+| Work scheduling | Separate fixed slot/quad budgets in Goose and C, synchronous main-thread mesh/upload | Single C-owned queues with byte/time/vertex budgets and priority (required cover, near, preview replacements, far); workers mesh CPU snapshots; upload scheduler slices bytes | Deferral only affects readiness, never mutates published state; measured frame budgets hold. |
+| GPU storage | Slab arena plus per-slot legacy VBO fallback; watermark retire | Slab arena only (ES3 VAO/ES2 layout path); allocate new slices/sections per asset, upload bounded slices, retire via fence/watermark; LRU only unreferenced assets | No buffer range referenced by a published bundle is ever overwritten or reused; no active-path per-slot VBO. |
+| Errors | Silent early returns/collisions; mismatched mirrors | Explicit state validation/rejection in C, counter increments, debug assertions; Goose keeps desired map separate from published truth | Invalid/stale operations have no effect on published state and are visible in stats/tests. |
+
+### 15.5 Why this explains each observed class
+
+- **Large inward block recedes/snaps/vanishes:** R1+R2+R3 for preview/shell visibility; R5/R6 for
+  budget/upload timing. The coarse face skip and preview mesh draw are separate mutable states, and
+  replacements overwrite/re-key slots rather than publishing a complete base+preview bundle.
+- **Nested blocks pop on approach/turn:** R3+R5 plus tier recomputation from live slot state and
+  C-side budget; any selection change re-enters the same mutable slot replacement path.
+- **Crossing brings seams/stale faces or large content swaps:** R4 (cross-slot AO/culling and
+  stale neighbor meshes on meta-only moves), R8 (frame-chain/content change not distinguished from
+  coordinate recentering), and R7-style full resync when forced. The previous view can be replaced
+  piecewise.
+- **Shrink/grow/tutorial transition blanks or shows partial world:** R7 non-atomic generation reset
+  (plus R2/R3 for previews), independent of depth precision; 16-bit emulation vs 24-bit captures
+  differ by only tiny fractions.
+- **Hitch/spike on edit/crossing/LOD toggle:** R5 global dirty fan-out and full 342/256 loops; R6
+  synchronous fallback uploads; budgets convert the spike into multi-frame partial states.
+
+---
+
+## 16. Implementation blueprint for the chunk/LOD refactor
+
+Status: **normative engineering blueprint** for Phases 2–4 in §11, incorporating the §15 findings.
+All FFI remains integer-only; names below are C contract names (Goose declarations go only in
+`src/fbw_bridge.goose`, with any export in `src/calc_main.goose` only). No save/worldgen output or
+gameplay behavior is changed.
+
+### 16.1 C registry objects and exact lifecycle
+
+C has one registry keyed by live handle (`int`, nonzero) with entries allocated up front or from a
+bounded pool (no steady-state malloc during frames). A handle entry owns a canonical key
+(`key_lo/key_hi`), band/type, descriptor transform `(bx,by,bz,biome)`, snapshot state, mesh-asset
+state, and published bundle pointer. C never interprets key semantics beyond equality/validation in
+debug mode.
+
+```text
+Snapshot slot: EMPTY -> STAGING(rev) -> COMMITTED(rev) -> (asset requests) -> ...
+Asset (per handle, rev, variant): REQUESTED -> BUILDING -> CPU_READY -> UPLOADING -> GPU_READY
+                                                                       \-> FAILED (old bundle kept)
+Published bundle (per handle): CURRENT -> DESIRED_DIRTY -> WAITING_FOR_ASSETS -> CURRENT(new pointer)
+Handle lifetime: LIVE -> DESTROY_REQUESTED -> RETIRING (after last bundle ref drops) -> DEAD
+Generation: ACTIVE(old) + BUILDING(new, optional) -> COMMITTING -> ACTIVE(new) -> old RETIRING
+```
+
+Normative rules:
+
+- `chunk_create`/`preview_create` rejects an already-live handle, invalid key/flags/band or
+  duplicate canonical key with a live handle (debug counter); it creates a fresh `EMPTY` entry with
+  a monotonically increasing internal epoch. Handles are never reused in a renderer session.
+- Staging a snapshot only changes `EMPTY`/`STAGING`; `commit_snapshot(handle, rev)` validates the
+  complete word set and moves the payload into an immutable C-owned snapshot object, then queues an
+  asset build for `(handle, rev, variant)`. It never edits the current published bundle. A newer
+  revision supersedes older queued/unbuilt assets; an obsolete build completing later is discarded
+  and counted (`obsolete_assets`).
+- Mesh assets are immutable once `GPU_READY`: referencing bundles read them without mutation. A
+  replacement asset for a newer revision/binding is a separate object. Releasing a slice/asset is
+  legal only after no published bundle references it and GPU retirement has completed.
+- `chunk_set_transform` updates only the descriptor fields; it recomputes origins/matrices/AABB on
+  the next draw-list build and never changes snapshot revision, mesh asset or hole mask. A
+  generation swap replaces the transform reference frame; this is a separate descriptor update and
+  still no mesh rebuild for identical local geometry.
+
+### 16.2 Snapshot transfer, validation and batching
+
+The §5.2 18³ layout and `x`-fastest byte order are unchanged. The §5.3 single-word API remains the
+correctness contract for staging; to avoid 1,458 FFI calls per chunk/preview on the Goose main
+thread, add an equivalent integer-only batch form (implementation may use either or both):
+
+```c
+// Writes words qidx..qidx+3 (exactly 4 consecutive u32 words) into the staging bank.
+void fbw_gl_chunk_push_snapshot_words4(int handle, int qidx0, int w0, int w1, int w2, int w3);
+void fbw_gl_preview_push_snapshot_words4(int preview_handle, int qidx0,
+                                         int w0, int w1, int w2, int w3);
+// Single-word variants remain for the last words/tests: chunk_push_snapshot_quad(handle,qidx,packed4)
+```
+
+- Staging validates `handle` is live and in staging, `qidx` is in `0..1457`, no word is written
+  twice, and batch ranges stay within the same handle's staging bank. Commit requires all 1,458
+  words present exactly once (bitmap/count), then copies/swaps to an immutable snapshot; an
+  incomplete/out-of-order commit is rejected, counted and leaves the previous snapshot/bundle
+  intact.
+- Goose builds the snapshot deterministically from the canonical world resolver/cell semantics
+  (including existing `resolve_child_frame_*`, block generation and pooling rules). The shared
+  `st.inward_blocks[256]` cache may remain an internal memoization aid, but cache slot ID, eviction
+  and collision replacement must never leak into key/handle identity or into C state; if two
+  desired previews hash-collide, the builder regenerates/copies each snapshot from canonical
+  identity. `invalidate_inward_cache` no longer signals a renderer reset.
+- Optional optimization after correctness gates: build snapshots in a small Goose work budget for
+  far/optional handles, nearest/required first; required-cover handles must commit before the
+  generation commit completes. Full snapshot sends happen only on new committed content/revision,
+  never on transform updates or ordinary crossings of survivors.
+
+### 16.3 Bundle publication and pass-coupling rules
+
+A published bundle for a parent handle is an immutable tuple:
+
+```
+bundle = {
+  generation, base_mesh_asset(rev, binding_version, hole_mask),
+  preview_refs[(cell_idx, preview_asset, preview_rev, tier, local_transform)],
+  descriptor(transform), pass_eligibility_flags
+}
+```
+
+Publication protocol (C-owned, single-threaded on the render thread after worker results):
+
+1. Goose updates desired bindings (`cell_bind_preview`/`cell_unbind_preview`) and preview
+   create/push/commit through the normal handles; C recomputes the desired hole mask and a
+   monotonic binding version. Multiple changes before the next `scene_end_frame` coalesce.
+2. C requests a base asset for `(handle, rev, desired_hole_mask, binding_version)` when the mask
+   changes. For a tier/preview replacement where the cell stays bound and occupancy does not
+   change, the hole mask is identical; only a new preview asset is required and the base mesh can
+   be reused.
+3. A candidate bundle becomes publishable only when every asset it references is `GPU_READY`, the
+   base asset's mask/binding version exactly matches the desired mask and the preview refs match
+   the desired bindings for that parent. Then C atomically replaces the parent's active bundle
+   pointer. If anything is pending, failed or superseded, the old bundle remains active.
+4. Unbind keeps the old preview ref in the old active bundle until the new base asset without that
+   hole is ready; publish then removes the preview ref and releases it (possibly into an
+   unreferenced LRU by canonical preview key, never into slot-index ownership).
+5. Destroying a bound preview is rejected while desired-referenced or published-referenced; it is
+   retired only after the new bundle swap and GPU safety.
+6. **Cell/pass coupling:** culling, distance-band selection and pass selection are evaluated once
+   per published parent bundle/cell, using a combined cell AABB that includes the cell's bound
+   preview volume. If the base mesh is eligible in a pass with a hole at cell `C`, the preview for
+   `C` is eligible in that same pass; if the cell is rejected, neither is drawn. Individual preview
+   AABB culling/range tests must not remove a preview while the base hole remains. The debug
+   invariant counter checks per frame that no drawn base bundle has a hole whose preview ref was
+   not drawn in the same pass, and no preview is drawn where the base face is present.
+
+### 16.4 Frame scheduling, worker meshing and incremental upload
+
+`scene_end_frame` is the only main-thread ownership/upload transition point (render_3d draws the
+frozen active bundles; it may advance fences/retire bookkeeping but not ownership):
+
+1. **Consume inputs:** validate committed handles/revisions, apply transform descriptor updates,
+   bind/unbind deltas, generation set/commit requests; record latest desired state.
+2. **Mesh dispatch:** enqueue CPU jobs for new/desired `(snapshot, variant)` assets. Workers read
+   only immutable snapshots and emit compact indexed asset buffers (4 verts/quad + shared
+   index pattern, sections ≤16,383 quads for uint16 indices). A bounded job queue and cancel/stale
+   checks drop jobs whose handle/rev is destroyed or superseded. Meshing is pure and never touches
+   GL, Goose memory or other slots.
+3. **Upload:** collect ready CPU assets by priority: required-cover new generation, active preview
+   replacement/base binding rebuild, near visible chunks, then optional/far assets. Allocate
+   *new* slab sections (or a new slab for growth), `glBufferSubData` in bounded slices (target
+   ≤64 KiB per slice/≤512 KiB and ≤1.5 ms per frame, tune via stats), and mark asset `GPU_READY`
+   only after the last slice. Never overwrite a slice referenced by an active or retiring bundle.
+   If the budget expires, stop mid-asset; it remains `UPLOADING` and unpublished; the old bundle
+   remains drawn. If the slab arena cannot allocate and eviction of unreferenced assets does not
+   free enough, wait and record `alloc_stall`; do not fall back to a mutable per-slot VBO.
+4. **Bundle publication:** evaluate parent desired bundles and generations in the same budget/
+   frame boundary; swap fully-ready bundles atomically; perform generation swap only when all
+   required-cover handles are publishable (§7.4).
+5. **Retire:** release superseded assets/bundles/slices after a GPU fence or conservative
+   multi-frame watermark; count waits. Destroyed handles drop from draw enumeration immediately at
+   the swap boundary.
+6. **Draw:** `render_3d` builds draw lists by enumerating active bundles in the active generation
+   (no 342-slot/dense scans), computes transforms in double→float, sorts within passes, applies
+   §7.2 state restore and §7.3 depth pass table. No state mutation that changes ownership.
+
+Budgets are measured in bytes/time and asset work, not slot counts or quad-push counts. Goose
+snapshot submission and C meshing/upload queues are decoupled. Under sustained overrun the old
+complete scene remains visible; correctness never depends on finishing inside one budget.
+
+### 16.5 Crossing, edit and generation rules (implementation detail)
+
+- **Canonical key includes content identity:** frame chain/depth/band, biome, seed/frame identity,
+  chunk coordinates, and for previews parent identity + cell + block + tier variant. It never
+  includes a slot number, a C pointer, a transient cache index or a draw offset. Goose computes
+  keys and owns the key→handle table; C stores key words only for validation/debug.
+- **Prefetch/near ring invariant:** before applying a coordinate crossing, all handles whose cells
+  can enter the near view (the old ring-1 set plus next boundary keys when within view radius) must
+  already be live and committed or created in the same transition; the old active chunk remains a
+  survivor handle with a new transform. Thus crossing does not reveal an unsubmitted near chunk.
+- **Pure recentering:** if the canonical frame chain/seed/biome is unchanged, only
+  `chunk_set_transform` calls are sent for surviving keys; zero snapshot commits/mesh builds for
+  them. New far-ring keys are created/committed progressively as they complete. Leaving keys are
+  destroyed and retired after swap/fence.
+- **Content-changing crossing:** if crossing changes the active frame chain/seed/biome such that
+  near-scene canonical keys are new content, start a new generation with required-cover handles for
+  the new near scene and keep the old generation drawn until the complete new scene is publishable.
+  Do not mix old/new content by coordinate slot reuse.
+- **Edits:** update the owning canonical chunk revision/snapshot; for each of the six face-adjacent
+  canonical chunk keys (if live), update its snapshot only when the edited local coordinate lies in
+  its padding (always for a direct face neighbor; use the deterministic world resolver rather than
+  scanning slots/grids). If a preview cell’s block changed or it becomes/ceases to be eligible,
+  update that parent’s desired binding map and preview handles normally. Diagonal/other chunks are
+  untouched until their own edits.
+- **Depth shrink/grow/tutorial/load:** bump scene generation, create/commit required-cover handles
+  including explicitly empty chunks, mark all required handles and previews; swap atomically when
+  ready. Do not call per-handle destroys on the old generation before swap.
+- **LOD option/level change:** changes only desired preview bindings/tier handles; snapshots of base
+  chunks do not change. C rebuilds/publishes bundles with final masks; old bundles stay visible
+  during pending changes.
+
+### 16.6 LOD residency stability and pooling
+
+- Goose's desired-set computation stays distance/view-independent as §8.2: distance-based scoring
+  with portal/subdivisible priority, LOD-level thresholds, additive/removal hysteresis and minimum
+  dwell; no yaw/pitch culling and no slot-order dependence. Current caps remain safety bounds
+  (L0 ≤256, L1 ≤64; dynamic caps as before).
+- A resident cell/handle is replaced only when a desired candidate satisfies the add threshold and
+  a displacement margin/dwell condition against the farthest non-candidate; replacement is a new
+  preview handle/variant, not an in-place overwrite. Tier changes create a new immutable variant
+  handle keyed by tier; tier upgrade/downgrade is published by bundle swap; old-tier asset stays
+  until swap.
+- Desired binding maps are recomputed from canonical keys/cell IDs in Goose; slot grids are
+  removed. Snapshot generation/cell requests are paced nearest-first; no "bypass budget when VBO
+  empty" or fixed slot-quota rule. Sparse/portal/accent cells are parity-tested under pooling so
+  pooled variants never lose visible features/silhouettes.
+- Preview visibility/position is always relative to its parent bundle's cell transform (and L1
+  parent frame), never copied from a reused slot's last draw origin. The combined cell AABB drives
+  pass/culling membership (§16.3).
+
+### 16.7 Depth, transform and GL-state isolation
+
+- Every mesh stores local band coordinates and belongs to a canonical handle with band/scale;
+  C computes origins in double from integer frame offsets and passes float matrices per draw
+  (§7.1). No world origin enters vertices or cache keys; no coordinate-only crossing can change
+  geometry or float precision.
+- Pass table and depth clears follow §7.3 exactly: far before near for each band group, depth
+  mask true for clears, depth test/mask/func/cull/blend set explicitly per pass; sky depth off;
+  dynamic near pass after far clear. The pass/coupling rule (§16.3) applies to base and previews;
+  previews inside a parent cell use that parent's pass range, not an independent range. 16-bit
+  quantization validation uses both native 24-bit and 1/256-emulated 16-bit captures (and native
+  16-bit when available); depth emulation state is not reset by per-frame 3D restore.
+- At 3D entry capture rawdraw's 2D state once per frame (scissor, color mask, depth test/mask/func/
+  range, cull, blend, viewport, framebuffer, VAO binding) and restore exactly on exit, binding VAO
+  0 / buffers 0 for ES2; renderer uses its own VAO per slab on ES3. Handshake assertions cover
+  VAO 0, buffer bindings, depth/scissor/blend/cull/color mask and rawdraw program/texture state.
+- ES2 fallback uses the same registry/bundle/snapshot/mesher/slab data path with the dual shader
+  and client-attribute layout path; it must not be a separate slot architecture. A missing ES3 proc
+  or shader failure demotes at runtime per §3 and is tested with `--gles 2`.
+
+### 16.8 Error handling, stats and assertions to add
+
+C must expose counters (debug-only, no gameplay effect): live handles/staged/committed snapshots;
+obsolete/rejected pushes/commits/binds/destroys; worker queued/running/dropped; asset bytes;
+upload bytes/time/alloc stalls; bundle desired/waiting/published/swapped; generation
+required/ready/swapped/cancelled; retire waits; `bundle_invariant_violations`,
+`hole_preview_pass_mismatches`, `hole_without_preview_draws`, `preview_without_hole_draws`,
+`slot_scans` (must reach 0 in v2), `legacy_vbo_uploads` (must be 0 in v2), `snapshot_commits_on_cross`
+(must be 0 for pure recentering), `transform_updates` and per-pass draw metrics. Debug asserts/tests
+check every bundle invariant (§5.4), handle/revision validity, no overwrite of active slices, no
+published asset retired, and complete required-cover sets. Scene/renderer teardown/context loss
+fences/invalidates all handles/assets without reusing stale GL names.
+
+### 16.9 Ordered refactor stages and gates (within the §11 phases)
+
+Platform work E0/E1 (runtime EGL/ES3 dispatch, GLSL 3.00 parity, preview flags/state handshake)
+proceeds as planned and does not change chunk/LOD ownership. Then:
+
+1. **R0 – Harness/assertion expansion (no behavior change).** Add preview stats/assertions for
+   bundle/holes/pass coupling, generation swaps, snapshot commits vs crossings, uploads/fallbacks
+   and new scripts (§16.10); add unit-style synthetic C tests for registry/snapshot/commit/
+   retirement. Baseline captures/logs remain current visuals. Gate: existing tests/corpus pass;
+   counters report current known failures without affecting rendering; all scenarios reproducible
+   at 640×360/1280×720 and both depth modes.
+2. **R1 – v2 C core (Phase 2).** Implement registry/handles, 18³ staging/commit/batch4, pure
+   padded mesher with parity comparator, slab-only assets with allocator/fence retire, worker queue,
+   upload budget scheduler, bundle/generation state machines, pass coupling and assertion stats;
+   keep legacy render path behind the existing switch for comparison until switch gate. Gate:
+   mesher parity vs legacy reference on sampled volumes (all styles/faces/AO/pooling), allocator
+   never overwrites live slices, synthetic budget/retire/atomic-bundle/generation tests pass, ES3
+   and ES2 paths compile; no Goose changes yet.
+3. **R2 – Goose single-owner scene switch (Phase 3).** Wire v2 FFI in `src/fbw_bridge.goose`/
+   `src/fbw_mobile.goose`; implement canonical key/handle manager, deterministic padded snapshot
+   builder (including previews from existing worldgen), transform-only recentering, content-change
+   generation barrier, localized edit dirtying, desired preview bindings and atomic publish; remove
+   active/parent/neighbor/inward legacy push paths from the active call graph. Gate: full scenario
+   corpus including space/planet/tutorial/nested, crossings/transform fixture, border edits,
+   shrink/grow, save/load, LOD toggle; G1–G10 pass; stats show no slot scans/cross-snapshot sends,
+   no per-slot fallback, old bundle/generation always retained while pending; HUD handshake and
+   depth matrix pass; Goose 1,720+ tests and save/worldgen fixtures unchanged.
+4. **R3 – LOD/tier stability and cleanup (Phase 4).** Apply §16.6 dwell/tier variant/LRU rules,
+   pool/parity tests, remove dense Goose/C slot arrays, grids, ready mirrors, legacy functions/
+   symbols and `FBW_FORCE_LEGACY_MESH`; update debug stats ABI and docs. Gate: stress at caps,
+   rapid tier toggles/turns/approaches show zero pops/holes/overlap, bounded uploads/memory and
+   no forbidden symbols; full matrix green.
+5. **R4 – Optimization/final verification (Phase 5).** Tune budgets/pass ranges from measured
+   stats only; optional ES3 optimizations behind probes; complete APK/preview verification,
+   measurements and docs; no release/tag rewrite without approval.
+
+### 16.10 Required new/expanded scenario assertions
+
+| Scenario | Setup | Required assertions |
+| --- | --- | --- |
+| Crossing transform fixture | Deterministic region where adjacent canonical keys keep same frame chain/content (or direct synthetic handle set); camera view held at same world-space pose across coordinate recentering | Survivor handles receive transform updates only: `snapshot_commits_on_cross=0`, `mesh_builds_on_cross=0`; no visual change in registration capture; no seams; near-ring handles live before/after. |
+| Content-changing crossing | Crossing that changes frame seed/biome (e.g. tutorial→space cell as logged) | Recognized as new canonical content/generation: old complete scene remains until new complete scene publishes; `generation_swap_count` increments in one frame; no blank/partial capture; no slot-reuse stale geometry. |
+| Border edit | Edit blocks at local 0 and 15 faces in active chunk with direct neighbors loaded; include rapid repeated edits | Only owning + face-adjacent padded snapshots commit; both bundles swap atomically; no seam/hole frame; edit near bound preview updates preview+parent hole mask coherently. |
+| Preview replacement/tier toggles | Cell near threshold, rapid bind/unbind/tier/LOD sweep and cap boundary; camera turns/approach | Every frame `bundle_invariant_violations=0`, `hole_preview_pass_mismatches=0`, `hole_without_preview_draws=0`, `preview_without_hole_draws=0`; old bundle persists until replacement GPU-ready; no hole/pop/duplicate coarse+preview; view yaw does not change desired set counts. |
+| Upload budget hold | Synthetic tiny upload/mesh budget plus multi-chunk transition; then normal budget | Old complete generation/bundle drawn during every pending frame; upload bytes/time bounded; no active slice overwrite; no `glBufferData` per asset; `alloc_stalls` behavior safe; no blank frame at swap. |
+| Memory/retire stress | Rapid edits/replacements/evictions until slab cap; force evictions | Retire waits/fences respected; referenced slices never reused; memory ≤cap; no torn geometry; LRU only unreferenced assets; fallback absent (`legacy_vbo_uploads=0`). |
+| Depth/pass/HUD matrix | Far/near passes with preview cells across all bands, resolutions, native 24-bit + 1/256-emulated 16-bit, ES3 + ES2 contexts; HUD-after-3D probe | Same pass eligibility for hole/preview; no missing far faces; depth captures stable (quantization-only differences); handshake checks all pass; shader compile clean; no ES3-only null calls. |
+| Slot-removal audit | Static grep/readelf plus runtime stats after full corpus | No dense 342/256/64 slot ownership/skip grids/ready mirrors in active v2 code; no `fbw_gl_mark_chunks_dirty`/legacy neighbor/inward push calls from Goose v2; no per-slot VBO fallback; `slot_scans=0`; no `libGLESv3.so` dependency; minSdk 23 intact. |
 
 
