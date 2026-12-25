@@ -1,0 +1,112 @@
+# fix_space_macro_regression.txt — checks neighbor VBO readiness,
+# macro-origin rebuilds across Outer Space chunk crossings, and
+# GL state handshake during deterministic rocket flight.
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/fix_space_macro_regression.txt
+#   fbw_preview --width 1280 --height 720 --depth-bits 16 --stats \
+#       --script tools/fbw_preview/scenarios/fix_space_macro_regression.txt
+
+tick 10
+state
+stats
+
+# --- Escape the tutorial into Outer Space (depth -1), enable rocket mode ---
+growout
+tick 8
+state
+flag 1 1
+flag 0 1
+
+# Ascend clear of the Ying Planet shell using the virtual flight stick.
+angles 0 60 0
+down 115 535 1
+move 115 448 1
+tick 55
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_00_ascend.png
+stats
+
+# --- Crossing 1: +X boundary ---
+pose 15.6 14.5 8.5 0 0 0
+tick 2
+down 115 535 1
+move 115 448 1
+tick 16
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_01_cross_px.png
+stats
+expect handshake_ok=1
+expect index_mode=1
+expect nb_geo>=100
+expect nb_dirty=0
+
+# --- Crossing 2: +Y boundary ---
+pose 8.5 15.6 8.5 0 90 0
+tick 2
+down 115 535 1
+move 115 448 1
+tick 16
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_02_cross_py.png
+stats
+expect handshake_ok=1
+expect index_mode=1
+expect nb_geo>=100
+expect nb_dirty=0
+
+# --- Crossing 3: +Z boundary ---
+pose 8.5 14.5 15.6 90 0 0
+tick 2
+down 115 535 1
+move 115 448 1
+tick 16
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_03_cross_pz.png
+stats
+expect handshake_ok=1
+expect index_mode=1
+expect nb_geo>=100
+expect nb_dirty=0
+
+# --- Crossing 4: -X boundary ---
+pose 0.4 14.5 8.5 180 0 0
+tick 2
+down 115 535 1
+move 115 448 1
+tick 16
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_04_cross_nx.png
+stats
+expect handshake_ok=1
+expect index_mode=1
+expect nb_geo>=100
+expect nb_dirty=0
+
+# --- Crossing 5: -Z boundary ---
+pose 8.5 14.5 0.4 270 0 0
+tick 2
+down 115 535 1
+move 115 448 1
+tick 16
+up 115 448 1
+tick 12
+state
+capture fbw_preview_out/fix_space_{w}x{h}_d{depthbits}_05_cross_nz.png
+stats
+expect handshake_ok=1
+expect index_mode=1
+expect nb_geo>=100
+expect nb_dirty=0
+
+stats

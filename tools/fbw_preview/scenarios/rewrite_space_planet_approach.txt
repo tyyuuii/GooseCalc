@@ -104,3 +104,5 @@ state
 capture fbw_preview_out/rewrite_space_{w}x{h}_d{depthbits}_19_nested_depth2.png
 
 stats
+expect handshake_ok=1
+expect index_mode=1

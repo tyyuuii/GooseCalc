@@ -148,3 +148,5 @@ capture fbw_preview_out/rewrite_lod_{w}x{h}_d{depthbits}_30_edit_border_undo.png
 lod 0 4 2
 tick 4
 stats
+expect handshake_ok=1
+expect index_mode=1

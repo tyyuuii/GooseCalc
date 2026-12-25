@@ -3277,7 +3277,7 @@ fn resolve_subchunk_slot(
 ) -> i32 {
     let child_d = parent_depth + 1;
     let cseed = resolve_child_frame_seed(parent_seed, parent_depth, mx, my, mz, blk);
-    let kh = cseed ^ ((blk as u64) * 0x9e3779b97f4a7c15) ^ (((child_d & 0xffff) as u64) * 0xbf58476d1ce4e5b9);
+    let kh = cseed ^ ((blk as u64) * 0x9e3779b97f4a7c15) ^ (((child_d & 0xffff) as u64) * 0xbf58476d1ce4e5b9) ^ (((parent_biome & 0xffff) as u64) * 0x94d049bb133111eb);
     let h0 = ((kh ^ (kh >> 8)) & 255) as! i32;
     if st.inward_used[h0] != 0 && st.inward_seeds[h0] == cseed && st.inward_blks[h0] == blk && st.inward_depths[h0] == child_d {
         return h0;
@@ -3701,7 +3701,7 @@ fn resolve_pending_neighbors(max_n: i32) -> i32 {
                 let d2 = dx * dx + dy * dy + dz * dz;
                 let inv_len = 1.0 / fsqrt(d2 as f64);
                 let fdot = ((dx as f64) * fx + (dy as f64) * fy + (dz as f64) * fz) * inv_len;
-                let sc = (rmax as f64) * 18.0 + (d2 as f64) * 1.5 - fdot * 16.0;
+                let sc = (rmax as f64) * 18.0 + (d2 as f64) * 1.5;
                 if pick_cnt < lim {
                     var p: i32 = pick_cnt - 1;
                     while p >= 0 && best_sc[p] > sc {

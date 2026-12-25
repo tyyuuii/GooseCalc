@@ -267,3 +267,9 @@ state
 capture fbw_preview_out/rewrite_cross_dp1_nZ_{w}x{h}_d{depthbits}_after.png
 
 stats
+expect handshake_ok=1
+expect scissor=0
+expect colormask=15
+expect depthfunc=513
+expect frontface=2305
+expect index_mode=1

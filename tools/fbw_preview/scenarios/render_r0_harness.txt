@@ -42,4 +42,8 @@ expect slot_scans>=0
 expect_clean
 expect snapshot_commits_on_cross=0
 expect mesh_builds_on_cross=0
+expect scissor=0
+expect colormask=15
+expect depthfunc=513
+expect frontface=2305
 stats

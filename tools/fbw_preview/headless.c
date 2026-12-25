@@ -983,6 +983,23 @@ static int stat_field_value(const char *name, long *out) {
     FBW_STAT_FIELD("snapshot_commits_on_cross", s.snapshot_commits_on_cross);
     FBW_STAT_FIELD("mesh_builds_on_cross", s.mesh_builds_on_cross);
     FBW_STAT_FIELD("transform_updates", s.transform_updates);
+    // GL state queried directly (LOD/AO state regression guards).
+    {
+        GLboolean scissor = GL_FALSE;
+        GLboolean cmask[4] = {GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE};
+        GLint depth_func = 0, front_face = 0;
+        glGetBooleanv(GL_SCISSOR_TEST, &scissor);
+        glGetBooleanv(GL_COLOR_WRITEMASK, cmask);
+        glGetIntegerv(GL_DEPTH_FUNC, &depth_func);
+        glGetIntegerv(GL_FRONT_FACE, &front_face);
+        FBW_STAT_FIELD("scissor", scissor != GL_FALSE ? 1 : 0);
+        FBW_STAT_FIELD("colormask", (cmask[0] != GL_FALSE) |
+                                    ((cmask[1] != GL_FALSE) << 1) |
+                                    ((cmask[2] != GL_FALSE) << 2) |
+                                    ((cmask[3] != GL_FALSE) << 3));
+        FBW_STAT_FIELD("depthfunc", depth_func);
+        FBW_STAT_FIELD("frontface", front_face);
+    }
 #undef FBW_STAT_FIELD
     return 0;
 }

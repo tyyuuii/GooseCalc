@@ -113,6 +113,7 @@ struct MobileController {
     sync_parent_by:    i32[5],
     sync_parent_bz:    i32[5],
     sync_parent_biome: i32[5],
+    sync_parent_seed:  u64[5],
     sync_nb_valid:     i32[342],
     sync_nb_gen:       i32[342],
     sync_nb_dx:        i32[342],
@@ -1381,7 +1382,8 @@ fn sync_chunks_to_gl() {
            g_mob.sync_parent_bx[p] != st.parent_bx[p] ||
            g_mob.sync_parent_by[p] != st.parent_by[p] ||
            g_mob.sync_parent_bz[p] != st.parent_bz[p] ||
-           g_mob.sync_parent_biome[p] != st.parent_biome[p] {
+           g_mob.sync_parent_biome[p] != st.parent_biome[p] ||
+           g_mob.sync_parent_seed[p] != st.parent_seed[p] {
             fbw_gl_set_parent_meta(p, pv, st.parent_bx[p], st.parent_by[p], st.parent_bz[p], st.parent_biome[p]);
             if pv != 0 {
                 let p_off = p * CHUNK_VOL;
@@ -1402,6 +1404,7 @@ fn sync_chunks_to_gl() {
             g_mob.sync_parent_by[p] = st.parent_by[p];
             g_mob.sync_parent_bz[p] = st.parent_bz[p];
             g_mob.sync_parent_biome[p] = st.parent_biome[p];
+            g_mob.sync_parent_seed[p] = st.parent_seed[p];
         }
         p = p + 1;
     }
@@ -1706,6 +1709,30 @@ fn sync_inward_to_gl() {
         y = y + 1;
     }
 
+    // Invalidate L1 slots covered by full neighbor chunks (coverage can change
+    // without a chunk_rev change); otherwise they hoard the L1 cap.
+    let l1_check_v = st.parent_valid[0];
+    let l1_check_hx = st.parent_bx[0];
+    let l1_check_hy = st.parent_by[0];
+    let l1_check_hz = st.parent_bz[0];
+    var l1_rs: i32 = 0;
+    while l1_rs < MAX_L1_INWARD_GL {
+        if g_mob.l1_inw_valid[l1_rs] != 0 {
+            let ox = g_mob.l1_inw_bx[l1_rs];
+            let oy = g_mob.l1_inw_by[l1_rs];
+            let oz = g_mob.l1_inw_bz[l1_rs];
+            if l1_check_v == 0 ||
+               is_l1_covered_by_neighbor(ox, oy, oz, l1_check_hx, l1_check_hy, l1_check_hz) != 0 {
+                let oidx = (oy << 8) | (oz << 4) | ox;
+                if g_mob.l1_slot_grid[oidx] == l1_rs { g_mob.l1_slot_grid[oidx] = -1; }
+                g_mob.l1_inw_valid[l1_rs] = 0;
+                fbw_gl_set_l1_inward_meta(l1_rs, 0, 0, 0, 0, 0);
+                any_dirty = 1;
+            }
+        }
+        l1_rs = l1_rs + 1;
+    }
+
     // 2. Select Layer 1 (16x -> 1x) candidates by distance only (view-independent)
     var l1_cand_cnt: i32 = 0;
     if st.parent_valid[0] != 0 {
@@ -1823,7 +1850,7 @@ fn sync_inward_to_gl() {
             var vd2: f64 = -1.0;
             s = 0;
             while s < MAX_INWARD_GL {
-                if g_mob.inw_valid[s] != 0 && g_mob.inw_last_seen[s] != tick {
+                if g_mob.inw_valid[s] != 0 && g_mob.inw_last_seen[s] != tick && tick - g_mob.inw_last_seen[s] >= 20 {
                     let vdx = (g_mob.inw_bx[s] as f64) + 0.5 - st.px;
                     let vdy = (g_mob.inw_by[s] as f64) + 0.5 - st.py;
                     let vdz = (g_mob.inw_bz[s] as f64) + 0.5 - st.pz;
@@ -1851,8 +1878,7 @@ fn sync_inward_to_gl() {
                 let cdz = (g_mob.cand_z[best_i] as f64) + 0.5 - st.pz;
                 let cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
                 if cd2 + l0_evict_margin >= vd2 {
-                    g_mob.cand_pin[best_i] = 1;
-                    l0_unpinned = l0_unpinned - 1;
+                    g_mob.cand_pin[best_i] = 2;
                     continue;
                 }
             }
@@ -1903,7 +1929,8 @@ fn sync_inward_to_gl() {
 
     // Prune excess slots if l0_cap shrank (e.g. LOD OPT toggled back ON or slider lowered).
     // Farthest-from-camera slots are dropped first so near detail stays resident.
-    while l0_active > l0_cap {
+    var prune_l0: i32 = 0;
+    while l0_active > l0_cap && prune_l0 < 10 {
         var oldest_s:  i32 = -1;
         var oldest_d2: f64 = -1.0;
         s = 0;
@@ -1926,6 +1953,7 @@ fn sync_inward_to_gl() {
         g_mob.inw_valid[oldest_s] = 0;
         fbw_gl_set_inward_meta(oldest_s, 0, 0, 0, 0, 0);
         l0_active = l0_active - 1;
+        prune_l0 = prune_l0 + 1;
         any_dirty = 1;
     }
 
@@ -1987,7 +2015,7 @@ fn sync_inward_to_gl() {
             var vd2: f64 = -1.0;
             s = 0;
             while s < MAX_L1_INWARD_GL {
-                if g_mob.l1_inw_valid[s] != 0 && g_mob.l1_inw_last_seen[s] != tick {
+                if g_mob.l1_inw_valid[s] != 0 && g_mob.l1_inw_last_seen[s] != tick && tick - g_mob.l1_inw_last_seen[s] >= 20 {
                     let vdx = ((g_mob.l1_inw_bx[s] as f64) + 0.5 - (l1hx as f64)) * 16.0 - st.px;
                     let vdy = ((g_mob.l1_inw_by[s] as f64) + 0.5 - (l1hy as f64)) * 16.0 - st.py;
                     let vdz = ((g_mob.l1_inw_bz[s] as f64) + 0.5 - (l1hz as f64)) * 16.0 - st.pz;
@@ -2015,8 +2043,7 @@ fn sync_inward_to_gl() {
                 let cdz = ((g_mob.l1_cand_z[best_i] as f64) + 0.5 - (l1hz as f64)) * 16.0 - st.pz;
                 let cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
                 if cd2 + l1_evict_margin >= vd2 {
-                    g_mob.l1_cand_pin[best_i] = 1;
-                    l1_unpinned = l1_unpinned - 1;
+                    g_mob.l1_cand_pin[best_i] = 2;
                     continue;
                 }
             }
@@ -2065,7 +2092,8 @@ fn sync_inward_to_gl() {
         any_dirty = 1;
     }
 
-    while l1_active > l1_cap {
+    var prune_l1: i32 = 0;
+    while l1_active > l1_cap && prune_l1 < 4 {
         let l1hx = st.parent_bx[0];
         let l1hy = st.parent_by[0];
         let l1hz = st.parent_bz[0];
@@ -2091,10 +2119,12 @@ fn sync_inward_to_gl() {
         g_mob.l1_inw_valid[oldest_s] = 0;
         fbw_gl_set_l1_inward_meta(oldest_s, 0, 0, 0, 0, 0);
         l1_active = l1_active - 1;
+        prune_l1 = prune_l1 + 1;
         any_dirty = 1;
     }
 
-    g_mob.inw_pending = if l0_unpinned > 0 || l1_unpinned > 0 { 1 } else { 0 };
+    g_mob.inw_pending = if l0_unpinned > 0 || l1_unpinned > 0 ||
+                          l0_active > l0_cap || l1_active > l1_cap { 1 } else { 0 };
     if any_dirty != 0 {
         fbw_gl_mark_inward_dirty();
     }
@@ -4914,7 +4944,8 @@ fn handle_modal_tap(x: i32, y: i32) {
             if vr != st.view_chunk_radius {
                 st.view_chunk_radius = vr;
                 st.autosave_dirty = 1;
-                load_current_chunk();
+                load_current_chunk_shifted(0, 0, 0);
+                g_mob.inw_force = 1;
                 var nv: i32 = 0;
                 var ci: i32 = 0;
                 while ci < MAX_NEIGHBORS {
@@ -5368,8 +5399,8 @@ fn fbw_mobile_pointer(x: i32, y: i32, pid_in: i32, ev_type: i32) {
                     if vr != st.view_chunk_radius {
                         st.view_chunk_radius = vr;
                         st.autosave_dirty = 1;
-                        load_current_chunk();
-                        g_mob.sync_force = 1;
+                        load_current_chunk_shifted(0, 0, 0);
+                        g_mob.inw_force = 1;
                     }
                 }
             }

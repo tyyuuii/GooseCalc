@@ -138,17 +138,17 @@
 #define MAX_BAND1_INIT      65536
 #define MAX_BAND1_HARD_CAP  2097152
 #define MAX_SLOT_SCRATCH    65536
-#define MAX_BAND2_VERTS     65536
-#define MAX_BAND3_VERTS     65536
-#define MAX_DYN_VERTS       32768
+#define MAX_BAND2_VERTS     131072
+#define MAX_BAND3_VERTS     131072
+#define MAX_DYN_VERTS       65536
 #define MAX_ENTS            96
 #define MAX_SHOTS           72
 #define MAX_PARTS           72
 
 // Per-frame meshing/upload budgets to eliminate streaming & turning hitches
 #define NB_REBUILD_BUDGET_PER_FRAME   24
-#define INW_L0_REBUILD_BUDGET         16
-#define INW_L1_REBUILD_BUDGET         6
+#define INW_L0_REBUILD_BUDGET         24
+#define INW_L1_REBUILD_BUDGET         16
 
 typedef struct {
     float x, y, z;
@@ -827,6 +827,7 @@ static int upload_indexed_mesh(FbwGpuMesh *dst, const FbwVert *src, int src_vert
         if (!have_range ||
             !ensure_idxtmp(qcount) ||
             !convert_quads_indexed(src, qstart, qcount, (FbwVert *)g_idx_utmp)) {
+            if (have_range) slab_free_range(slab, start, qcount);
             for (int k = 0; k < made; k++) {
                 slab_free_range(nm.sections[k].slab, nm.sections[k].quad_start,
                                 nm.sections[k].quad_count);
@@ -1452,6 +1453,23 @@ static void push_quad_uv_dyn(FbwVert **pbuf, int *cnt, int *max_v, int allow_gro
     buf[(*cnt)++] = (FbwVert){ x3, y3, z3, u3, v3, light, style, r, g, b, a };
 }
 
+static void push_quad_ao_uv_dyn(FbwVert **pbuf, int *cnt, int *max_v, int allow_grow,
+                                float x0, float y0, float z0, float u0, float v0,
+                                float x1, float y1, float z1, float u1, float v1,
+                                float x2, float y2, float z2, float u2, float v2,
+                                float x3, float y3, float z3, float u3, float v3,
+                                float l0, float l1, float l2, float l3,
+                                float style, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (!ensure_vert_cap(pbuf, max_v, *cnt + 6, allow_grow)) return;
+    FbwVert *buf = *pbuf;
+    buf[(*cnt)++] = (FbwVert){ x0, y0, z0, u0, v0, l0, style, r, g, b, a };
+    buf[(*cnt)++] = (FbwVert){ x1, y1, z1, u1, v1, l1, style, r, g, b, a };
+    buf[(*cnt)++] = (FbwVert){ x2, y2, z2, u2, v2, l2, style, r, g, b, a };
+    buf[(*cnt)++] = (FbwVert){ x0, y0, z0, u0, v0, l0, style, r, g, b, a };
+    buf[(*cnt)++] = (FbwVert){ x2, y2, z2, u2, v2, l2, style, r, g, b, a };
+    buf[(*cnt)++] = (FbwVert){ x3, y3, z3, u3, v3, l3, style, r, g, b, a };
+}
+
 static void push_quad_ao(FbwVert *buf, int *cnt, int max_v,
                          float x0, float y0, float z0,
                          float x1, float y1, float z1,
@@ -1538,7 +1556,9 @@ static inline int is_l1_covered_by_neighbor(int x, int y, int z) {
     int dx = x - g_parent_bx[0];
     int dy = y - g_parent_by[0];
     int dz = z - g_parent_bz[0];
-    return neighbor_slot_at_offset(dx, dy, dz) >= 0 ? 1 : 0;
+    int nb = neighbor_slot_at_offset(dx, dy, dz);
+    if (nb < 0) return 0;
+    return (g_nb_vcnt[nb] > 0 || !g_nb_vbo_dirty[nb]) ? 1 : 0;
 }
 
 static inline uint8_t chunk_at(int layer, int x, int y, int z) {
@@ -1596,7 +1616,14 @@ static inline int inward_occ(int layer, int slot, int lx, int ly, int lz,
     if (nb == BLK_AIR) return 0;
     if (nx >= 0 && nx < 16 && ny >= 0 && ny < 16 && nz >= 0 && nz < 16) {
         const int *grid = (layer == 0) ? g_inward_grid : g_l1_inward_grid;
-        if (grid[(ny << 8) | (nz << 4) | nx] >= 0) return 0;
+        int nslot = grid[(ny << 8) | (nz << 4) | nx];
+        if (nslot >= 0) {
+            const uint8_t *narr = (layer == 0) ? g_inward[nslot] : g_l1_inward[nslot];
+            int sx = (ix < 0) ? 15 : ((ix >= 16) ? 0 : ix);
+            int sy = (iy < 0) ? 15 : ((iy >= 16) ? 0 : iy);
+            int sz = (iz < 0) ? 15 : ((iz >= 16) ? 0 : iz);
+            return narr[(sy << 8) | (sz << 4) | sx] != BLK_AIR ? 1 : 0;
+        }
     }
     return 1;
 }
@@ -1684,7 +1711,7 @@ static void mesh_inward_slot_pooled(int layer, int slot, int lx, int ly, int lz,
     const float oy = py_off + (float)ly * parent_scale;
     const float oz = pz_off + (float)lz * parent_scale;
     const uint8_t *arr = (layer == 0) ? g_inward[slot] : g_l1_inward[slot];
-    const int thresh = (step == 2) ? 2 : 12;
+    const int thresh = (step == 2) ? 1 : 4;
     uint8_t pooled[512];
     int py, pz, px;
     for (py = 0; py < dim; py++) {
@@ -1730,29 +1757,107 @@ static void mesh_inward_slot_pooled(int layer, int slot, int lx, int ly, int lz,
                 float wx0 = ox + (float)px * sc, wx1 = wx0 + sc;
                 float wy0 = oy + (float)py * sc, wy1 = wy0 + sc;
                 float wz0 = oz + (float)pz * sc, wz1 = wz0 + sc;
+                // +Y
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
-                                  1.00f, style + FACE_PY, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
+                                     1.05f * a0, 1.05f * a1, 1.05f * a2, 1.05f * a3, style + FACE_PY, r, g, b, 255);
                 }
+                // -Y
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
-                                  0.60f, style + FACE_NY, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
+                                     0.60f * a0, 0.60f * a1, 0.60f * a2, 0.60f * a3, style + FACE_NY, r, g, b, 255);
                 }
+                // +X
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
-                                  0.88f, style + FACE_PX, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
+                                     0.88f * a0, 0.88f * a1, 0.88f * a2, 0.88f * a3, style + FACE_PX, r, g, b, 255);
                 }
+                // -X
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
-                                  0.76f, style + FACE_NX, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
+                                     0.76f * a0, 0.76f * a1, 0.76f * a2, 0.76f * a3, style + FACE_NX, r, g, b, 255);
                 }
+                // +Z
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px, py, pz + 1, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
-                                  0.95f, style + FACE_PZ, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz + 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
+                                     0.95f * a0, 0.95f * a1, 0.95f * a2, 0.95f * a3, style + FACE_PZ, r, g, b, 255);
                 }
+                // -Z
                 if (!pooled_occ(pooled, dim, layer, lx, ly, lz, px, py, pz - 1, hole_x, hole_y, hole_z, skip_hole)) {
-                    push_quad_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
-                                  0.70f, style + FACE_NZ, r, g, b, 255);
+                    float a0 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a1 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py - 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a2 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px - 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    float a3 = corner_ao(pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole),
+                                         pooled_occ(pooled, dim, layer, lx, ly, lz, px + 1, py + 1, pz - 1, hole_x, hole_y, hole_z, skip_hole));
+                    push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
+                                     0.70f * a0, 0.70f * a1, 0.70f * a2, 0.70f * a3, style + FACE_NZ, r, g, b, 255);
                 }
             }
         }
@@ -1907,7 +2012,7 @@ static void mesh_neighbor_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_gro
     // +Y and -Y faces: slice along Y (d = y), u = x (0..15), v = z (0..15)
     for (int dir = 0; dir < 2; dir++) {
         int dy = (dir == 0) ? 1 : -1;
-        float light = (dir == 0) ? 1.00f : 0.60f;
+        float light = (dir == 0) ? 1.05f : 0.60f;
         float face_id = (dir == 0) ? FACE_PY : FACE_NY;
         for (d = 0; d < 16; d++) {
             int any = 0;
@@ -1951,20 +2056,33 @@ static void mesh_neighbor_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_gro
                     float z0 = oz + (float)v, z1 = z0 + (float)h;
                     float u0 = (w > 1) ? 0.001f : 0.0f, u1 = (w > 1) ? ((float)w - 0.001f) : 1.0f;
                     float v0 = (h > 1) ? 0.001f : 0.0f, v1 = (h > 1) ? ((float)h - 0.001f) : 1.0f;
+                    int x_lo = u, x_hi = u + w - 1, z_lo = v, z_hi = v + h - 1;
+                    int fy = d + (dir == 0 ? 1 : -1);
+                    float a0, a1, a2, a3;
                     if (dir == 0) {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         x0, wy, z1, u0, v0,
-                                         x1, wy, z1, u1, v0,
-                                         x1, wy, z0, u1, v1,
-                                         x0, wy, z0, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, x_lo - 1, fy, z_hi), nb_chunk_occ(nb, x_lo, fy, z_hi + 1), nb_chunk_occ(nb, x_lo - 1, fy, z_hi + 1));
+                        a1 = corner_ao(nb_chunk_occ(nb, x_hi + 1, fy, z_hi), nb_chunk_occ(nb, x_hi, fy, z_hi + 1), nb_chunk_occ(nb, x_hi + 1, fy, z_hi + 1));
+                        a2 = corner_ao(nb_chunk_occ(nb, x_hi + 1, fy, z_lo), nb_chunk_occ(nb, x_hi, fy, z_lo - 1), nb_chunk_occ(nb, x_hi + 1, fy, z_lo - 1));
+                        a3 = corner_ao(nb_chunk_occ(nb, x_lo - 1, fy, z_lo), nb_chunk_occ(nb, x_lo, fy, z_lo - 1), nb_chunk_occ(nb, x_lo - 1, fy, z_lo - 1));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            x0, wy, z1, u0, v0,
+                                            x1, wy, z1, u1, v0,
+                                            x1, wy, z0, u1, v1,
+                                            x0, wy, z0, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     } else {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         x0, wy, z0, u0, v0,
-                                         x1, wy, z0, u1, v0,
-                                         x1, wy, z1, u1, v1,
-                                         x0, wy, z1, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, x_lo - 1, fy, z_lo), nb_chunk_occ(nb, x_lo, fy, z_lo - 1), nb_chunk_occ(nb, x_lo - 1, fy, z_lo - 1));
+                        a1 = corner_ao(nb_chunk_occ(nb, x_hi + 1, fy, z_lo), nb_chunk_occ(nb, x_hi, fy, z_lo - 1), nb_chunk_occ(nb, x_hi + 1, fy, z_lo - 1));
+                        a2 = corner_ao(nb_chunk_occ(nb, x_hi + 1, fy, z_hi), nb_chunk_occ(nb, x_hi, fy, z_hi + 1), nb_chunk_occ(nb, x_hi + 1, fy, z_hi + 1));
+                        a3 = corner_ao(nb_chunk_occ(nb, x_lo - 1, fy, z_hi), nb_chunk_occ(nb, x_lo, fy, z_hi + 1), nb_chunk_occ(nb, x_lo - 1, fy, z_hi + 1));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            x0, wy, z0, u0, v0,
+                                            x1, wy, z0, u1, v0,
+                                            x1, wy, z1, u1, v1,
+                                            x0, wy, z1, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     }
                     u += w;
                 }
@@ -2019,20 +2137,33 @@ static void mesh_neighbor_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_gro
                     float y0 = oy + (float)v, y1 = y0 + (float)h;
                     float u0 = (w > 1) ? 0.001f : 0.0f, u1 = (w > 1) ? ((float)w - 0.001f) : 1.0f;
                     float v0 = (h > 1) ? 0.001f : 0.0f, v1 = (h > 1) ? ((float)h - 0.001f) : 1.0f;
+                    int fx = d + (dir == 0 ? 1 : -1);
+                    int y_lo = v, y_hi = v + h - 1, z_lo = u, z_hi = u + w - 1;
+                    float a0, a1, a2, a3;
                     if (dir == 0) {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         wx, y0, z1, u0, v0,
-                                         wx, y0, z0, u1, v0,
-                                         wx, y1, z0, u1, v1,
-                                         wx, y1, z1, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, fx, y_lo - 1, z_hi), nb_chunk_occ(nb, fx, y_lo, z_hi + 1), nb_chunk_occ(nb, fx, y_lo - 1, z_hi + 1));
+                        a1 = corner_ao(nb_chunk_occ(nb, fx, y_lo - 1, z_lo), nb_chunk_occ(nb, fx, y_lo, z_lo - 1), nb_chunk_occ(nb, fx, y_lo - 1, z_lo - 1));
+                        a2 = corner_ao(nb_chunk_occ(nb, fx, y_hi + 1, z_lo), nb_chunk_occ(nb, fx, y_hi, z_lo - 1), nb_chunk_occ(nb, fx, y_hi + 1, z_lo - 1));
+                        a3 = corner_ao(nb_chunk_occ(nb, fx, y_hi + 1, z_hi), nb_chunk_occ(nb, fx, y_hi, z_hi + 1), nb_chunk_occ(nb, fx, y_hi + 1, z_hi + 1));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            wx, y0, z1, u0, v0,
+                                            wx, y0, z0, u1, v0,
+                                            wx, y1, z0, u1, v1,
+                                            wx, y1, z1, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     } else {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         wx, y0, z0, u0, v0,
-                                         wx, y0, z1, u1, v0,
-                                         wx, y1, z1, u1, v1,
-                                         wx, y1, z0, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, fx, y_lo - 1, z_lo), nb_chunk_occ(nb, fx, y_lo, z_lo - 1), nb_chunk_occ(nb, fx, y_lo - 1, z_lo - 1));
+                        a1 = corner_ao(nb_chunk_occ(nb, fx, y_lo - 1, z_hi), nb_chunk_occ(nb, fx, y_lo, z_hi + 1), nb_chunk_occ(nb, fx, y_lo - 1, z_hi + 1));
+                        a2 = corner_ao(nb_chunk_occ(nb, fx, y_hi + 1, z_hi), nb_chunk_occ(nb, fx, y_hi, z_hi + 1), nb_chunk_occ(nb, fx, y_hi + 1, z_hi + 1));
+                        a3 = corner_ao(nb_chunk_occ(nb, fx, y_hi + 1, z_lo), nb_chunk_occ(nb, fx, y_hi, z_lo - 1), nb_chunk_occ(nb, fx, y_hi + 1, z_lo - 1));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            wx, y0, z0, u0, v0,
+                                            wx, y0, z1, u1, v0,
+                                            wx, y1, z1, u1, v1,
+                                            wx, y1, z0, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     }
                     u += w;
                 }
@@ -2087,20 +2218,33 @@ static void mesh_neighbor_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_gro
                     float y0 = oy + (float)v, y1 = y0 + (float)h;
                     float u0 = (w > 1) ? 0.001f : 0.0f, u1 = (w > 1) ? ((float)w - 0.001f) : 1.0f;
                     float v0 = (h > 1) ? 0.001f : 0.0f, v1 = (h > 1) ? ((float)h - 0.001f) : 1.0f;
+                    int fz = d + (dir == 0 ? 1 : -1);
+                    int x_lo = u, x_hi = u + w - 1, y_lo = v, y_hi = v + h - 1;
+                    float a0, a1, a2, a3;
                     if (dir == 0) {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         x0, y0, wz, u0, v0,
-                                         x1, y0, wz, u1, v0,
-                                         x1, y1, wz, u1, v1,
-                                         x0, y1, wz, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, x_lo - 1, y_lo, fz), nb_chunk_occ(nb, x_lo, y_lo - 1, fz), nb_chunk_occ(nb, x_lo - 1, y_lo - 1, fz));
+                        a1 = corner_ao(nb_chunk_occ(nb, x_hi + 1, y_lo, fz), nb_chunk_occ(nb, x_hi, y_lo - 1, fz), nb_chunk_occ(nb, x_hi + 1, y_lo - 1, fz));
+                        a2 = corner_ao(nb_chunk_occ(nb, x_hi + 1, y_hi, fz), nb_chunk_occ(nb, x_hi, y_hi + 1, fz), nb_chunk_occ(nb, x_hi + 1, y_hi + 1, fz));
+                        a3 = corner_ao(nb_chunk_occ(nb, x_lo - 1, y_hi, fz), nb_chunk_occ(nb, x_lo, y_hi + 1, fz), nb_chunk_occ(nb, x_lo - 1, y_hi + 1, fz));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            x0, y0, wz, u0, v0,
+                                            x1, y0, wz, u1, v0,
+                                            x1, y1, wz, u1, v1,
+                                            x0, y1, wz, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     } else {
-                        push_quad_uv_dyn(pbuf, cnt, max_v, allow_grow,
-                                         x1, y0, wz, u0, v0,
-                                         x0, y0, wz, u1, v0,
-                                         x0, y1, wz, u1, v1,
-                                         x1, y1, wz, u0, v1,
-                                         light, style + face_id, r, g, b, 255);
+                        a0 = corner_ao(nb_chunk_occ(nb, x_hi + 1, y_lo, fz), nb_chunk_occ(nb, x_hi, y_lo - 1, fz), nb_chunk_occ(nb, x_hi + 1, y_lo - 1, fz));
+                        a1 = corner_ao(nb_chunk_occ(nb, x_lo - 1, y_lo, fz), nb_chunk_occ(nb, x_lo, y_lo - 1, fz), nb_chunk_occ(nb, x_lo - 1, y_lo - 1, fz));
+                        a2 = corner_ao(nb_chunk_occ(nb, x_lo - 1, y_hi, fz), nb_chunk_occ(nb, x_lo, y_hi + 1, fz), nb_chunk_occ(nb, x_lo - 1, y_hi + 1, fz));
+                        a3 = corner_ao(nb_chunk_occ(nb, x_hi + 1, y_hi, fz), nb_chunk_occ(nb, x_hi, y_hi + 1, fz), nb_chunk_occ(nb, x_hi + 1, y_hi + 1, fz));
+                        push_quad_ao_uv_dyn(pbuf, cnt, max_v, allow_grow,
+                                            x1, y0, wz, u0, v0,
+                                            x0, y0, wz, u1, v0,
+                                            x0, y1, wz, u1, v1,
+                                            x1, y1, wz, u0, v1,
+                                            light * a0, light * a1, light * a2, light * a3,
+                                            style + face_id, r, g, b, 255);
                     }
                     u += w;
                 }
@@ -2156,103 +2300,103 @@ static void mesh_layer_to(FbwVert **pbuf, int *cnt, int *max_v, int allow_grow,
 
                 // +Y with smooth corner AO
                 if (!mesh_layer_occ(layer, x, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x - 1, y + 1, z),
-                                         chunk_occ(layer, x, y + 1, z + 1),
-                                         chunk_occ(layer, x - 1, y + 1, z + 1));
-                    float a1 = corner_ao(chunk_occ(layer, x + 1, y + 1, z),
-                                         chunk_occ(layer, x, y + 1, z + 1),
-                                         chunk_occ(layer, x + 1, y + 1, z + 1));
-                    float a2 = corner_ao(chunk_occ(layer, x + 1, y + 1, z),
-                                         chunk_occ(layer, x, y + 1, z - 1),
-                                         chunk_occ(layer, x + 1, y + 1, z - 1));
-                    float a3 = corner_ao(chunk_occ(layer, x - 1, y + 1, z),
-                                         chunk_occ(layer, x, y + 1, z - 1),
-                                         chunk_occ(layer, x - 1, y + 1, z - 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x - 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x + 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x + 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x - 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
                                      1.05f * a0, 1.05f * a1, 1.05f * a2, 1.05f * a3, style + FACE_PY, r, g, b, 255);
                 }
                 // -Y
                 if (!mesh_layer_occ(layer, x, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x - 1, y - 1, z),
-                                         chunk_occ(layer, x, y - 1, z - 1),
-                                         chunk_occ(layer, x - 1, y - 1, z - 1));
-                    float a1 = corner_ao(chunk_occ(layer, x + 1, y - 1, z),
-                                         chunk_occ(layer, x, y - 1, z - 1),
-                                         chunk_occ(layer, x + 1, y - 1, z - 1));
-                    float a2 = corner_ao(chunk_occ(layer, x + 1, y - 1, z),
-                                         chunk_occ(layer, x, y - 1, z + 1),
-                                         chunk_occ(layer, x + 1, y - 1, z + 1));
-                    float a3 = corner_ao(chunk_occ(layer, x - 1, y - 1, z),
-                                         chunk_occ(layer, x, y - 1, z + 1),
-                                         chunk_occ(layer, x - 1, y - 1, z + 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x - 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x + 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x + 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x - 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
                                      0.60f * a0, 0.60f * a1, 0.60f * a2, 0.60f * a3, style + FACE_NY, r, g, b, 255);
                 }
                 // +X
                 if (!mesh_layer_occ(layer, x + 1, y, z, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x + 1, y - 1, z),
-                                         chunk_occ(layer, x + 1, y, z + 1),
-                                         chunk_occ(layer, x + 1, y - 1, z + 1));
-                    float a1 = corner_ao(chunk_occ(layer, x + 1, y - 1, z),
-                                         chunk_occ(layer, x + 1, y, z - 1),
-                                         chunk_occ(layer, x + 1, y - 1, z - 1));
-                    float a2 = corner_ao(chunk_occ(layer, x + 1, y + 1, z),
-                                         chunk_occ(layer, x + 1, y, z - 1),
-                                         chunk_occ(layer, x + 1, y + 1, z - 1));
-                    float a3 = corner_ao(chunk_occ(layer, x + 1, y + 1, z),
-                                         chunk_occ(layer, x + 1, y, z + 1),
-                                         chunk_occ(layer, x + 1, y + 1, z + 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x + 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x + 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x + 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x + 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
                                      0.88f * a0, 0.88f * a1, 0.88f * a2, 0.88f * a3, style + FACE_PX, r, g, b, 255);
                 }
                 // -X
                 if (!mesh_layer_occ(layer, x - 1, y, z, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x - 1, y - 1, z),
-                                         chunk_occ(layer, x - 1, y, z - 1),
-                                         chunk_occ(layer, x - 1, y - 1, z - 1));
-                    float a1 = corner_ao(chunk_occ(layer, x - 1, y - 1, z),
-                                         chunk_occ(layer, x - 1, y, z + 1),
-                                         chunk_occ(layer, x - 1, y - 1, z + 1));
-                    float a2 = corner_ao(chunk_occ(layer, x - 1, y + 1, z),
-                                         chunk_occ(layer, x - 1, y, z + 1),
-                                         chunk_occ(layer, x - 1, y + 1, z + 1));
-                    float a3 = corner_ao(chunk_occ(layer, x - 1, y + 1, z),
-                                         chunk_occ(layer, x - 1, y, z - 1),
-                                         chunk_occ(layer, x - 1, y + 1, z - 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x - 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x - 1, y - 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x - 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x - 1, y + 1, z, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
                                      0.76f * a0, 0.76f * a1, 0.76f * a2, 0.76f * a3, style + FACE_NX, r, g, b, 255);
                 }
                 // +Z
                 if (!mesh_layer_occ(layer, x, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x - 1, y, z + 1),
-                                         chunk_occ(layer, x, y - 1, z + 1),
-                                         chunk_occ(layer, x - 1, y - 1, z + 1));
-                    float a1 = corner_ao(chunk_occ(layer, x + 1, y, z + 1),
-                                         chunk_occ(layer, x, y - 1, z + 1),
-                                         chunk_occ(layer, x + 1, y - 1, z + 1));
-                    float a2 = corner_ao(chunk_occ(layer, x + 1, y, z + 1),
-                                         chunk_occ(layer, x, y + 1, z + 1),
-                                         chunk_occ(layer, x + 1, y + 1, z + 1));
-                    float a3 = corner_ao(chunk_occ(layer, x - 1, y, z + 1),
-                                         chunk_occ(layer, x, y + 1, z + 1),
-                                         chunk_occ(layer, x - 1, y + 1, z + 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x - 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x + 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x + 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x - 1, y, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z + 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
                                      0.95f * a0, 0.95f * a1, 0.95f * a2, 0.95f * a3, style + FACE_PZ, r, g, b, 255);
                 }
                 // -Z
                 if (!mesh_layer_occ(layer, x, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward)) {
-                    float a0 = corner_ao(chunk_occ(layer, x + 1, y, z - 1),
-                                         chunk_occ(layer, x, y - 1, z - 1),
-                                         chunk_occ(layer, x + 1, y - 1, z - 1));
-                    float a1 = corner_ao(chunk_occ(layer, x - 1, y, z - 1),
-                                         chunk_occ(layer, x, y - 1, z - 1),
-                                         chunk_occ(layer, x - 1, y - 1, z - 1));
-                    float a2 = corner_ao(chunk_occ(layer, x - 1, y, z - 1),
-                                         chunk_occ(layer, x, y + 1, z - 1),
-                                         chunk_occ(layer, x - 1, y + 1, z - 1));
-                    float a3 = corner_ao(chunk_occ(layer, x + 1, y, z - 1),
-                                         chunk_occ(layer, x, y + 1, z - 1),
-                                         chunk_occ(layer, x + 1, y + 1, z - 1));
+                    float a0 = corner_ao(mesh_layer_occ(layer, x + 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a1 = corner_ao(mesh_layer_occ(layer, x - 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y - 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a2 = corner_ao(mesh_layer_occ(layer, x - 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x - 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
+                    float a3 = corner_ao(mesh_layer_occ(layer, x + 1, y, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward),
+                                         mesh_layer_occ(layer, x + 1, y + 1, z - 1, hole_x, hole_y, hole_z, skip_hole, skip_inward));
                     push_quad_ao_dyn(pbuf, cnt, max_v, allow_grow, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
                                      0.70f * a0, 0.70f * a1, 0.70f * a2, 0.70f * a3, style + FACE_NZ, r, g, b, 255);
                 }
@@ -2379,6 +2523,7 @@ static void rebuild_neighbor_slot_vbo(int nb) {
     }
     stat_mesh_built(cnt);
     g_nb_vbo_dirty[nb] = 0;
+    g_shell_dirty = 1;
 }
 
 // Rebuilds dirty neighbor slots into their individual VBOs. Immediate ring-1
@@ -2770,10 +2915,10 @@ static void emit_beam_prism(float x1, float y1, float z1,
     for (int s = 0; s < 4; s++) {
         int sn = (s + 1) & 3;
         push_quad(g_dyn_verts, &g_dyn_vert_cnt, MAX_DYN_VERTS,
-                  x1 + px[s],  y1 + py[s],  z1 + pz[s],
-                  x2 + px[s],  y2 + py[s],  z2 + pz[s],
-                  x2 + px[sn], y2 + py[sn], z2 + pz[sn],
                   x1 + px[sn], y1 + py[sn], z1 + pz[sn],
+                  x2 + px[sn], y2 + py[sn], z2 + pz[sn],
+                  x2 + px[s],  y2 + py[s],  z2 + pz[s],
+                  x1 + px[s],  y1 + py[s],  z1 + pz[s],
                   light, 9.0f + face_ids[s], r, g, b, 255);
     }
 }
@@ -2785,7 +2930,7 @@ static void build_dynamic_verts(const float planes[6][4]) {
     for (i = 0; i < g_ent_cnt; i++) {
         FbwEnt *e = &g_ents[i];
         int k = e->kind;
-        if (!sphere_in_frustum(planes, e->x, e->y, e->z, 1.4f)) continue;
+        if (!sphere_in_frustum(planes, e->x, e->y, e->z, 2.0f)) continue;
         float dx = e->x - g_cam_x, dy = e->y - g_cam_y, dz = e->z - g_cam_z;
         float d2 = dx * dx + dy * dy + dz * dz;
 
@@ -3143,6 +3288,7 @@ FBW_VIS_DEFAULT void fbw_gl_set_parent_meta(int layer, int valid, int bx, int by
                    g_parent_biome[layer] != biome);
     if (changed) {
         if (layer == 0) {
+            g_macro_dirty = 1;
             g_shell_dirty = 1;
             g_inward_dirty = 1;
             // Layer-1 inward geometry is positioned relative to parent 0.
@@ -3243,6 +3389,13 @@ static void mark_touching_neighbors_dirty(int dx, int dy, int dz) {
         int s = neighbor_slot_at_offset(nx, ny, nz);
         if (s >= 0) g_nb_vbo_dirty[s] = 1;
     }
+    stat_slot_scans(MAX_INWARD_SLOTS + MAX_L1_INWARD_SLOTS);
+    for (int i = 0; i < MAX_INWARD_SLOTS; i++) {
+        if (g_inward_valid[i]) g_inw_vbo_dirty[i] = 1;
+    }
+    for (int i = 0; i < MAX_L1_INWARD_SLOTS; i++) {
+        if (g_l1_inward_valid[i]) g_l1_inw_vbo_dirty[i] = 1;
+    }
     g_shell_dirty = 1;
     g_inward_dirty = 1;
 }
@@ -3264,6 +3417,16 @@ FBW_VIS_DEFAULT void fbw_gl_set_neighbor_meta(int nb, int valid, int dx, int dy,
         g_neighbor_biome[nb] = biome;
         if (dx >= -3 && dx <= 3 && dy >= -3 && dy <= 3 && dz >= -3 && dz <= 3) {
             g_neighbor_map[neigh_map_idx(dx, dy, dz)] = nb + 1;
+        }
+        g_nb_vbo_dirty[nb] = 1;
+        mark_touching_neighbors_dirty(old_dx, old_dy, old_dz);
+        mark_touching_neighbors_dirty(dx, dy, dz);
+        stat_slot_scans(MAX_INWARD_SLOTS + MAX_L1_INWARD_SLOTS);
+        for (int i = 0; i < MAX_INWARD_SLOTS; i++) {
+            if (g_inward_valid[i]) g_inw_vbo_dirty[i] = 1;
+        }
+        for (int i = 0; i < MAX_L1_INWARD_SLOTS; i++) {
+            if (g_l1_inward_valid[i]) g_l1_inw_vbo_dirty[i] = 1;
         }
         return;
     }
@@ -3344,6 +3507,7 @@ FBW_VIS_DEFAULT void fbw_gl_set_inward_meta(int slot, int valid, int bx, int by,
     g_inward_biome[slot] = biome;
     if (changed) {
         g_shell_dirty = 1;
+        g_active_chunk_dirty = 1;
         g_inward_tier[slot] = 0;
         g_inw_ready[slot] = 0;
         if (valid) {
@@ -3373,6 +3537,7 @@ FBW_VIS_DEFAULT void fbw_gl_push_inward_quad(int slot, int qidx, int packed4) {
     if (g_inw_grid_on[slot]) g_shell_dirty = 1;
     g_inw_vbo_dirty[slot] = 1;
     g_inward_dirty = 1;
+    g_active_chunk_dirty = 1;
 }
 
 FBW_VIS_DEFAULT void fbw_gl_set_l1_inward_meta(int slot, int valid, int bx, int by, int bz, int biome) {
@@ -3583,6 +3748,19 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
             g_macro_dirty = 1;
             g_shell_dirty = 1;
             g_inward_dirty = 1;
+            for (int i = 0; i < g_slab_cnt; i++) {
+                if (g_slabs[i].buf) glDeleteBuffers(1, &g_slabs[i].buf);
+                FbwFreeRange *r = g_slabs[i].free_list;
+                while (r) { FbwFreeRange *n = r->next; free(r); r = n; }
+            }
+            memset(g_slabs, 0, sizeof(g_slabs));
+            g_slab_cnt = 0;
+            g_slab_quads_used = 0;
+            g_slab_quads_total = 0;
+            g_retire_cnt = 0;
+            g_bound_vbo = 0;
+            g_bound_ibo = 0;
+            g_bound_vbo_off = -1;
             stat_slot_scans(MAX_NEIGHBORS);
             for (int i = 0; i < MAX_NEIGHBORS; i++) {
                 if (g_neighbor_valid[i] && g_nb_has_blocks[i]) g_nb_vbo_dirty[i] = 1;
@@ -3591,6 +3769,13 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
     }
     init_gl_resources();
     if (!g_gl_ready) { stat_end_frame(t_render0); return; }
+
+    GLboolean saved_scissor_test = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean saved_color_mask[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, saved_color_mask);
+    GLint saved_depth_func = 0, saved_front_face = 0;
+    glGetIntegerv(GL_DEPTH_FUNC, &saved_depth_func);
+    glGetIntegerv(GL_FRONT_FACE, &saved_front_face);
 
     if (!g_inward_dirty && !g_disable_lod) {
         int si;
@@ -3616,6 +3801,16 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
             }
         }
     }
+
+    if (g_active_chunk_dirty) {
+        static const int touch_dirs[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        for (int ti = 0; ti < 6; ti++) {
+            int ts = neighbor_slot_at_offset(touch_dirs[ti][0], touch_dirs[ti][1], touch_dirs[ti][2]);
+            if (ts >= 0) g_nb_vbo_dirty[ts] = 1;
+        }
+        g_active_chunk_dirty = 0;
+    }
+    rebuild_dirty_neighbors(NULL);
 
     int need_ox = g_macro_dirty || g_shell_dirty || g_inward_dirty || g_chunks_dirty;
     double ox[MAX_PARENTS], oy[MAX_PARENTS], oz[MAX_PARENTS];
@@ -3656,6 +3851,10 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
     glViewport(0, 0, g_vp_w, g_vp_h);
 
     // 1. 3D-projected Sky dome pass (no depth write, zero +/-PI wrap seam)
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(1, 1, 1, 1);
+    glDepthFunc(GL_LESS);
+    glFrontFace(GL_CCW);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
@@ -3756,7 +3955,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
         glUniform1f(g_u_fog_max, 0.56f);
         draw_gpu_mesh(&g_band3_mesh, g_vbo_band3, 0, g_band3_cnt, FBW_PASS_MACRO3_FAR);
         glClear(GL_DEPTH_BUFFER_BIT);
-        build_mvp_band(mvp, aspect, c3x, c3y, c3z, 0.25f, 128.0f);
+        build_mvp_band(mvp, aspect, c3x, c3y, c3z, 0.001f, 128.0f);
         glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
         glUniform3f(g_u_cam, c3x, c3y, c3z);
         glUniform2f(g_u_fog_params, 260.0f, 3800.0f);
@@ -3777,7 +3976,7 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
         glUniform1f(g_u_fog_max, 0.60f);
         draw_gpu_mesh(&g_band2_mesh, g_vbo_band2, 0, g_band2_cnt, FBW_PASS_MACRO2_FAR);
         glClear(GL_DEPTH_BUFFER_BIT);
-        build_mvp_band(mvp, aspect, c2x, c2y, c2z, 0.25f, 128.0f);
+        build_mvp_band(mvp, aspect, c2x, c2y, c2z, 0.001f, 128.0f);
         glUniformMatrix4fv(g_u_mvp, 1, GL_FALSE, mvp);
         glUniform3f(g_u_cam, c2x, c2y, c2z);
         glUniform2f(g_u_fog_params, 160.0f, 3200.0f);
@@ -3794,24 +3993,14 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
     float mvp_l0_far[16], mvp_l0_near[16];
     float planes_l1_far[6][4], planes_l1_near[6][4];
     float planes_l0_far[6][4], planes_l0_near[6][4];
-    build_mvp_band(mvp_l1_far, aspect, g_cam_x, g_cam_y, g_cam_z, 20.0f, 560.0f);
-    build_mvp_band(mvp_l1_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.12f, 32.0f);
-    build_mvp_band(mvp_l0_far, aspect, g_cam_x, g_cam_y, g_cam_z, 16.0f, 96.0f);
-    build_mvp_band(mvp_l0_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.12f, 32.0f);
+    build_mvp_band(mvp_l1_far, aspect, g_cam_x, g_cam_y, g_cam_z, 12.0f, 560.0f);
+    build_mvp_band(mvp_l1_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.20f, 32.0f);
+    build_mvp_band(mvp_l0_far, aspect, g_cam_x, g_cam_y, g_cam_z, 12.0f, 128.0f);
+    build_mvp_band(mvp_l0_near, aspect, g_cam_x, g_cam_y, g_cam_z, 0.20f, 32.0f);
     extract_frustum_planes(mvp_l1_far, planes_l1_far);
     extract_frustum_planes(mvp_l1_near, planes_l1_near);
     extract_frustum_planes(mvp_l0_far, planes_l0_far);
     extract_frustum_planes(mvp_l0_near, planes_l0_near);
-
-    if (g_active_chunk_dirty) {
-        static const int touch_dirs[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-        for (int ti = 0; ti < 6; ti++) {
-            int ts = neighbor_slot_at_offset(touch_dirs[ti][0], touch_dirs[ti][1], touch_dirs[ti][2]);
-            if (ts >= 0) g_nb_vbo_dirty[ts] = 1;
-        }
-        g_active_chunk_dirty = 0;
-    }
-    rebuild_dirty_neighbors(planes_l0_near);
 
     // Layer-1 far pass
     glClear(GL_DEPTH_BUFFER_BIT);
@@ -3890,6 +4079,11 @@ FBW_VIS_DEFAULT void fbw_gl_render_3d(void) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(0);
     stat_end_frame(t_render0);
+    if (saved_scissor_test) glEnable(GL_SCISSOR_TEST);
+    else glDisable(GL_SCISSOR_TEST);
+    glColorMask(saved_color_mask[0], saved_color_mask[1], saved_color_mask[2], saved_color_mask[3]);
+    glDepthFunc(saved_depth_func);
+    glFrontFace(saved_front_face);
 }
 
 FBW_VIS_DEFAULT void fbw_gl_debug_query(FbwGlDebugStats *out) {
@@ -5185,7 +5379,7 @@ static void v2_mesh_preview(const FbwV2Snapshot *snap, int tier, int parent_band
     const int step = (tier == 1) ? 2 : 4;
     const int dim = 16 / step;
     const float sc = parent_scale / (float)dim;
-    const int thresh = (step == 2) ? 2 : 12;
+    const int thresh = (step == 2) ? 1 : 4;
     uint8_t pooled[512]; // max dim 8 (tier 1); tier 2 uses 4^3
     for (int py = 0; py < dim; py++) {
         for (int pz = 0; pz < dim; pz++) {
@@ -5229,29 +5423,113 @@ static void v2_mesh_preview(const FbwV2Snapshot *snap, int tier, int parent_band
                 float wx0 = (float)px * sc, wx1 = wx0 + sc;
                 float wy0 = (float)py * sc, wy1 = wy0 + sc;
                 float wz0 = (float)pz * sc, wz1 = wz0 + sc;
+                // +Y
                 if (!v2_pooled_occ(snap, pooled, dim, px, py + 1, pz)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
-                                  1.00f, style + FACE_PY, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz + 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz + 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz - 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy1,wz1, wx1,wy1,wz1, wx1,wy1,wz0, wx0,wy1,wz0,
+                                     1.05f * a0, 1.05f * a1, 1.05f * a2, 1.05f * a3,
+                                     style + FACE_PY, r, g, b, 255);
                 }
+                // -Y
                 if (!v2_pooled_occ(snap, pooled, dim, px, py - 1, pz)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
-                                  0.60f, style + FACE_NY, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz - 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz - 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz + 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx1,wy0,wz0, wx1,wy0,wz1, wx0,wy0,wz1,
+                                     0.60f * a0, 0.60f * a1, 0.60f * a2, 0.60f * a3,
+                                     style + FACE_NY, r, g, b, 255);
                 }
+                // +X
                 if (!v2_pooled_occ(snap, pooled, dim, px + 1, py, pz)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
-                                  0.88f, style + FACE_PX, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz + 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz - 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz - 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz1, wx1,wy0,wz0, wx1,wy1,wz0, wx1,wy1,wz1,
+                                     0.88f * a0, 0.88f * a1, 0.88f * a2, 0.88f * a3,
+                                     style + FACE_PX, r, g, b, 255);
                 }
+                // -X
                 if (!v2_pooled_occ(snap, pooled, dim, px - 1, py, pz)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
-                                  0.76f, style + FACE_NX, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz - 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz + 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz + 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz0, wx0,wy0,wz1, wx0,wy1,wz1, wx0,wy1,wz0,
+                                     0.76f * a0, 0.76f * a1, 0.76f * a2, 0.76f * a3,
+                                     style + FACE_NX, r, g, b, 255);
                 }
+                // +Z
                 if (!v2_pooled_occ(snap, pooled, dim, px, py, pz + 1)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
-                                  0.95f, style + FACE_PZ, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz + 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz + 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz + 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz + 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz + 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx0,wy0,wz1, wx1,wy0,wz1, wx1,wy1,wz1, wx0,wy1,wz1,
+                                     0.95f * a0, 0.95f * a1, 0.95f * a2, 0.95f * a3,
+                                     style + FACE_PZ, r, g, b, 255);
                 }
+                // -Z
                 if (!v2_pooled_occ(snap, pooled, dim, px, py, pz - 1)) {
-                    push_quad_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
-                                  0.70f, style + FACE_NZ, r, g, b, 255);
+                    float a0 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py - 1, pz - 1));
+                    float a1 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py - 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py - 1, pz - 1));
+                    float a2 = corner_ao(v2_pooled_occ(snap, pooled, dim, px - 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px - 1, py + 1, pz - 1));
+                    float a3 = corner_ao(v2_pooled_occ(snap, pooled, dim, px + 1, py, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px, py + 1, pz - 1),
+                                         v2_pooled_occ(snap, pooled, dim, px + 1, py + 1, pz - 1));
+                    push_quad_ao_dyn(pbuf, cnt, cap, 1, wx1,wy0,wz0, wx0,wy0,wz0, wx0,wy1,wz0, wx1,wy1,wz0,
+                                     0.70f * a0, 0.70f * a1, 0.70f * a2, 0.70f * a3,
+                                     style + FACE_NZ, r, g, b, 255);
                 }
             }
         }

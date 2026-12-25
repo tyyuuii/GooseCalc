@@ -1,0 +1,42 @@
+# fix_lod_ao_state_regression.txt — deterministic 3D LOD toggle and chunk-crossing
+# regression check: GL state (scissor, colormask, depthfunc, frontface) and
+# handshake must stay intact after LOD/AO toggles and boundary crossings.
+# Run from repo root (headless preview build):
+#   fbw_preview --width 1280 --height 720 --depth-bits 24 --stats \
+#       --script tools/fbw_preview/scenarios/fix_lod_ao_state_regression.txt
+#   (repeat at 640x360 and/or --depth-bits 16)
+
+tick 8
+enterspace 8 7 8
+flag 1 1
+tick 12
+capture fbw_preview_out/fix_lod_ao_{w}x{h}_d{depthbits}_00_space.png
+stats
+
+# LOD on / off toggle.
+flag 2 1
+tick 12
+capture fbw_preview_out/fix_lod_ao_{w}x{h}_d{depthbits}_01_lod_on.png
+stats
+flag 2 0
+tick 12
+capture fbw_preview_out/fix_lod_ao_{w}x{h}_d{depthbits}_02_lod_off.png
+stats
+
+# Boundary crossings (Z then X).
+cross 2 1
+tick 12
+capture fbw_preview_out/fix_lod_ao_{w}x{h}_d{depthbits}_03_cross_z.png
+stats
+cross 0 1
+tick 12
+capture fbw_preview_out/fix_lod_ao_{w}x{h}_d{depthbits}_04_cross_x.png
+stats
+
+expect handshake_ok=1
+expect scissor=0
+expect colormask=15
+expect depthfunc=513
+expect frontface=2305
+expect index_mode=1
+expect nb_dirty=0
